@@ -1,0 +1,95 @@
+//! Pure civil-calendar helpers for Unix-second <-> proleptic Gregorian conversion.
+//!
+//! Uses Howard Hinnant's floor-division civil-date algorithms so negative timestamps
+//! and dates before 1970 round-trip exactly without any OS timezone database access.
+
+/// A proleptic Gregorian calendar date.
+pub struct CivilDate {
+	pub year: I64
+	pub month: I64
+	pub day: I64
+}
+
+/// Floored integer division (`a / b` rounded toward negative infinity) for positive `b`.
+@NoGC
+fun FloorDiv(a: I64, b: I64) -> I64 {
+	var q = a / b
+	let r = a % b
+	if r != 0 && r < 0 != b < 0 {
+		q -= 1
+	}
+	q
+}
+
+/// Floored modulo in `[0, b)` for positive `b`.
+@NoGC
+fun FloorMod(a: I64, b: I64) -> I64 {
+	var r = a % b
+	if r != 0 && r < 0 != b < 0 {
+		r += b
+	}
+	r
+}
+
+/// Returns `true` when `year` is a Gregorian leap year.
+@NoGC
+fun IsLeapYear(year: I64) -> Bool {
+	if FloorMod(year, 400) == 0 { return true }
+	if FloorMod(year, 100) == 0 { return false }
+	FloorMod(year, 4) == 0
+}
+
+/// Returns the number of days in `month` (`1..12`) of `year`.
+@NoGC
+fun DaysInMonth(year: I64, month: I64) -> I64 {
+	if month == 2 {
+		if IsLeapYear(year) { return 29 }
+		return 28
+	}
+	if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+	31
+}
+
+/// Converts a civil date to days since `1970-01-01` (which is day `0`).
+@NoGC
+fun DaysFromCivil(year: I64, month: I64, day: I64) -> I64 {
+	var y = year
+	if month <= 2 {
+		y -= 1
+	}
+	let era = FloorDiv(y, 400)
+	let yoe = y - era * 400
+	let mp = if month > 2 { month - 3 } else { month + 9 }
+	let doy = (153 * mp + 2) / 5 + day - 1
+	let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+	era * 146097 + doe - 719468
+}
+
+/// Converts days since `1970-01-01` to a proleptic Gregorian civil date.
+@NoGC
+fun CivilFromDays(days: I64) -> CivilDate {
+	let z = days + 719468
+	let era = FloorDiv(z, 146097)
+	let doe = z - era * 146097
+	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	var year = yoe + era * 400
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+	let mp = (5 * doy + 2) / 153
+	let day = doy - (153 * mp + 2) / 5 + 1
+	var month = mp
+	if mp < 10 {
+		month = mp + 3
+	} else {
+		month = mp - 9
+	}
+	if month <= 2 {
+		year += 1
+	}
+	CivilDate{ year: year; month: month; day: day }
+}
+
+/// Returns weekday `0..7` (Sunday = `0`) for days since `1970-01-01` (Thursday = `4`).
+@NoGC
+fun WeekdayFromDays(days: I64) -> I64 {
+	FloorMod(days + 4, 7)
+}

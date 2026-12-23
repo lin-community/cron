@@ -1,0 +1,395 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+fun SchedBump(m: Mutex[I64]) {
+	m.With((v) => {
+		*v += 1
+		.()
+	})
+}
+
+fun SchedGet(m: Mutex[I64]) -> I64 {
+	m.Get()
+}
+
+fun SchedWaitRuns(s: Scheduler, taskId: String, want: I64, timeoutMs: I64) -> Bool {
+	var waited: I64 = 0
+	for waited < timeoutMs {
+		match s.Stats(taskId) {
+			.Some(st) => {
+				if st.runs >= want { return true }
+			}
+			.None => {}
+		}
+		time.SleepMillis(2)
+		waited += 2
+	}
+	false
+}
+
+fun SchedWaitSkips(s: Scheduler, taskId: String, want: I64, timeoutMs: I64) -> Bool {
+	var waited: I64 = 0
+	for waited < timeoutMs {
+		match s.Stats(taskId) {
+			.Some(st) => {
+				if st.skips >= want { return true }
+			}
+			.None => {}
+		}
+		time.SleepMillis(2)
+		waited += 2
+	}
+	false
+}
+
+fun SchedWaitIdle(s: Scheduler, taskId: String, timeoutMs: I64) -> Bool {
+	var waited: I64 = 0
+	for waited < timeoutMs {
+		match s.Stats(taskId) {
+			.Some(st) => {
+				if st.inFlight == 0 { return true }
+			}
+			.None => {}
+		}
+		time.SleepMillis(2)
+		waited += 2
+	}
+	false
+}
+
+fun SchedWaitCounter(m: Mutex[I64], want: I64, timeoutMs: I64) -> Bool {
+	var waited: I64 = 0
+	for waited < timeoutMs {
+		if m.Get() >= want { return true }
+		time.SleepMillis(2)
+		waited += 2
+	}
+	false
+}
+
+@Test
+fun TestSchedulerRegistryValidationAndRunNow(t: ^testing.Test) {
+	let counter = Mutex[I64].New(0)
+	var handlers: Map[String, JobFn] = [:]
+	handlers.Set("tick", () => { SchedBump(counter) })
+	let fake = Mutex[I64].New(0)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	t.AssertOk(sched.Schedule("job", "0 * * * *", "tick"))
+	// Duplicate task ID rejected.
+	match sched.Schedule("job", "0 * * * *", "tick") {
+		.Ok(_) => t.Fail("duplicate task ID must be rejected")
+		.Err(e) => t.Equal(e.kind, .DuplicateJob)
+	}
+	// Unknown handler rejected at registration.
+	match sched.Schedule("other", "0 * * * *", "missing") {
+		.Ok(_) => t.Fail("unknown handler must be rejected")
+		.Err(e) => t.Equal(e.kind, .UnknownJob)
+	}
+	match sched.Stats("absent") {
+		.Some(_) => t.Fail("missing task stats must be None")
+		.None => {}
+	}
+	// RunNow rejects unknown task IDs.
+	match sched.RunNow("absent") {
+		.Ok(_) => t.Fail("unknown task RunNow must fail")
+		.Err(e) => t.Equal(e.kind, .UnknownJob)
+	}
+	t.AssertOk(sched.RunNow("job"))
+	t.Assert(SchedWaitCounter(counter, 1, 500), "RunNow executes handler")
+	let pbad = match sched.Pause("absent") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .UnknownJob
+	}
+	t.Assert(pbad, "Pause rejects unknown task")
+	let rbad = match sched.Resume("absent") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .UnknownJob
+	}
+	t.Assert(rbad, "Resume rejects unknown task")
+	sched.Stop()
+	t.Assert(sched.IsStopped(), "IsStopped after Stop")
+	match sched.RunNow("job") {
+		.Ok(_) => t.Fail("RunNow after Stop must fail")
+		.Err(e) => t.Equal(e.kind, .Closed)
+	}
+	match sched.Schedule("late", "0 * * * *", "tick") {
+		.Ok(_) => t.Fail("Schedule after Stop must fail")
+		.Err(e) => t.Equal(e.kind, .Closed)
+	}
+	match sched.RegisterHandler("late", () => {}) {
+		.Ok(_) => t.Fail("RegisterHandler after Stop must fail")
+		.Err(e) => t.Equal(e.kind, .Closed)
+	}
+}
+
+@Test
+fun TestSchedulerFakeClockPauseResumeAndStopLatency(t: ^testing.Test) {
+	let counter = Mutex[I64].New(0)
+	var handlers: Map[String, JobFn] = [:]
+	handlers.Set("tick", () => { SchedBump(counter) })
+	let fake = Mutex[I64].New(0)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	t.AssertOk(sched.Schedule("job", "* * * * * *", "tick"))
+	t.AssertOk(sched.Start())
+	t.AssertOk(sched.Start()) // idempotent start
+	fake.Set(1)
+	t.Assert(SchedWaitRuns(sched, "job", 1, 500), "first fake-clock tick fires")
+	t.Assert(SchedWaitIdle(sched, "job", 500), "first job finishes")
+	t.Equal(SchedGet(counter), 1, "handler ran once")
+
+	sched.PauseAll()
+	fake.Set(2)
+	time.SleepMillis(30)
+	match sched.Stats("job") {
+		.Some(st) => t.Equal(st.runs, 1, "global pause suppresses ticks")
+		.None => t.Fail("stats missing")
+	}
+	sched.ResumeAll()
+	fake.Set(3)
+	t.Assert(SchedWaitRuns(sched, "job", 2, 500), "global resume resumes ticks")
+	t.Assert(SchedWaitIdle(sched, "job", 500), "second job finishes")
+
+	t.AssertOk(sched.Pause("job"))
+	fake.Set(4)
+	time.SleepMillis(30)
+	match sched.Stats("job") {
+		.Some(st) => {
+			t.Equal(st.runs, 2, "task pause suppresses ticks")
+			t.Assert(st.paused, "paused flag set")
+		}
+		.None => t.Fail("stats missing")
+	}
+	t.AssertOk(sched.Resume("job"))
+	fake.Set(5)
+	t.Assert(SchedWaitRuns(sched, "job", 3, 500), "task resume resumes ticks")
+	t.Assert(SchedWaitIdle(sched, "job", 500), "third job finishes")
+
+	t.AssertOk(sched.RunNow("job"))
+	t.Assert(SchedWaitRuns(sched, "job", 4, 500), "RunNow increments run count")
+	t.Assert(SchedWaitIdle(sched, "job", 500), "RunNow job finishes")
+
+	let t0 = time.Instant.Now()
+	sched.Stop()
+	sched.Stop()
+	sched.Stop()
+	let elapsed = t0.Elapsed().AsMillis()
+	t.Assert(elapsed < 500, "idempotent Stop exits under 500ms, got " + elapsed.ToString())
+	t.Assert(sched.IsStopped(), "IsStopped after repeated Stop")
+	t.Assert(!sched.IsStarted(), "loop exited after Stop")
+}
+
+@Test
+fun TestSchedulerWallClockJumpAndRollback(t: ^testing.Test) {
+	let counter = Mutex[I64].New(0)
+	var handlers: Map[String, JobFn] = [:]
+	let fake = Mutex[I64].New(0)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	t.AssertOk(sched.RegisterHandler("tick", () => { SchedBump(counter) }))
+	t.AssertOk(sched.AddJob("job", "* * * * * *", "tick", .Skip))
+	t.AssertOk(sched.Start())
+
+	// Forward jump / sleep: jumping from 0 to 100 must coalesce missed ticks into 1 run.
+	fake.Set(100)
+	t.Assert(SchedWaitRuns(sched, "job", 1, 500), "forward jump fires once")
+	t.Assert(SchedWaitIdle(sched, "job", 500), "forward jump job finishes")
+	time.SleepMillis(30)
+	match sched.Stats("job") {
+		.Some(st) => t.Equal(st.runs, 1, "forward jump does not storm missed ticks")
+		.None => t.Fail("stats missing")
+	}
+
+	// Backward jump / rollback: rolling back to 50 must never re-fire, even after ResumeAll/Resume.
+	fake.Set(50)
+	time.SleepMillis(25)
+	sched.PauseAll()
+	sched.ResumeAll()
+	t.AssertOk(sched.Pause("job"))
+	t.AssertOk(sched.Resume("job"))
+	fake.Set(99)
+	time.SleepMillis(25)
+	match sched.Stats("job") {
+		.Some(st) => t.Equal(st.runs, 1, "rollback prevents re-triggering before lastFiredSec")
+		.None => t.Fail("stats missing")
+	}
+	// Still at lastFiredSec (100) must not re-fire.
+	fake.Set(100)
+	time.SleepMillis(25)
+	match sched.Stats("job") {
+		.Some(st) => t.Equal(st.runs, 1, "equal to lastFiredSec does not re-fire")
+		.None => t.Fail("stats missing")
+	}
+	// Advancing past lastFiredSec (101) resumes normal ticking.
+	fake.Set(101)
+	t.Assert(SchedWaitRuns(sched, "job", 2, 500), "tick after lastFiredSec fires")
+	t.Assert(SchedWaitIdle(sched, "job", 500), "second job finishes")
+	t.Equal(SchedGet(counter), 2, "handler ran exactly twice")
+	sched.Stop()
+}
+
+@Test
+fun TestSchedulerNewAndRegisterHandler(t: ^testing.Test) {
+	let sched = Scheduler.New()
+	match sched.RegisterHandler("", () => {}) {
+		.Ok(_) => t.Fail("empty handler name must fail")
+		.Err(e) => t.Equal(e.kind, .Syntax)
+	}
+	t.AssertOk(sched.RegisterHandler("noop", () => {}))
+	t.AssertOk(sched.AddJob("j", "0 0 * * *", "noop", .Allow))
+	t.AssertOk(sched.RunNow("j"))
+	t.Assert(SchedWaitRuns(sched, "j", 1, 500), "AddJob job runs via RunNow")
+	sched.Stop()
+}
+
+@Test
+fun TestSchedulerFourJobsSlowSkipOverlapGuard(t: ^testing.Test) {
+	let c1 = Mutex[I64].New(0)
+	let c2 = Mutex[I64].New(0)
+	let c3 = Mutex[I64].New(0)
+	let cSlow = Mutex[I64].New(0)
+	var handlers: Map[String, JobFn] = [:]
+	handlers.Set("h1", () => { SchedBump(c1) })
+	handlers.Set("h2", () => { SchedBump(c2) })
+	handlers.Set("h3", () => { SchedBump(c3) })
+	handlers.Set("slow", () => {
+		time.SleepMillis(80)
+		SchedBump(cSlow)
+	})
+	let fake = Mutex[I64].New(0)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	t.AssertOk(sched.Schedule("j1", "* * * * * *", "h1"))
+	t.AssertOk(sched.Schedule("j2", "* * * * * *", "h2"))
+	t.AssertOk(sched.Schedule("j3", "* * * * * *", "h3"))
+	t.AssertOk(sched.Schedule("slow", "* * * * * *", "slow"))
+	t.AssertOk(sched.Start())
+	fake.Set(1)
+	t.Assert(SchedWaitRuns(sched, "j1", 1, 500), "j1 first tick")
+	t.Assert(SchedWaitRuns(sched, "j2", 1, 500), "j2 first tick")
+	t.Assert(SchedWaitRuns(sched, "j3", 1, 500), "j3 first tick")
+	t.Assert(SchedWaitRuns(sched, "slow", 1, 500), "slow first dispatch")
+	// Slow job is sleeping for 80ms; advancing the clock triggers a skipped overlap.
+	fake.Set(2)
+	t.Assert(SchedWaitRuns(sched, "j1", 2, 500), "j1 second tick")
+	t.Assert(SchedWaitRuns(sched, "j2", 2, 500), "j2 second tick")
+	t.Assert(SchedWaitRuns(sched, "j3", 2, 500), "j3 second tick")
+	t.Assert(SchedWaitSkips(sched, "slow", 1, 500), "slow overlap is skipped")
+	match sched.Stats("slow") {
+		.Some(st) => t.Equal(st.runs, 1, "skip overlap guard prevents re-entry")
+		.None => t.Fail("slow stats missing")
+	}
+	t.Assert(SchedWaitIdle(sched, "slow", 1000), "slow job eventually finishes")
+	t.Assert(SchedWaitCounter(cSlow, 1, 500), "slow handler completed once")
+	fake.Set(3)
+	t.Assert(SchedWaitRuns(sched, "slow", 2, 500), "slow runs again after completion")
+	t.Assert(SchedWaitIdle(sched, "slow", 1000), "slow second run completes")
+	t.Assert(SchedWaitCounter(cSlow, 2, 500), "slow handler completed twice")
+	t.Assert(SchedGet(c1) >= 2 && SchedGet(c2) >= 2 && SchedGet(c3) >= 2, "fast jobs ran at least twice")
+
+	let t0 = time.Instant.Now()
+	sched.Stop()
+	sched.Stop()
+	let elapsed = t0.Elapsed().AsMillis()
+	t.Assert(elapsed < 500, "Stop with slow in-flight job exits under 500ms, got " + elapsed.ToString())
+	t.Assert(SchedWaitIdle(sched, "slow", 1000), "in-flight slow job drains after Stop")
+}
+
+@Test
+fun TestSchedulerAllowOverlap(t: ^testing.Test) {
+	let cSlow = Mutex[I64].New(0)
+	var handlers: Map[String, JobFn] = [:]
+	handlers.Set("slow", () => {
+		time.SleepMillis(60)
+		SchedBump(cSlow)
+	})
+	let fake = Mutex[I64].New(0)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 5 }, () => fake.Get())
+	t.AssertOk(sched.Schedule("slow", "* * * * * *", "slow"))
+	t.AssertOk(sched.Start())
+	fake.Set(1)
+	t.Assert(SchedWaitRuns(sched, "slow", 1, 500), "allow first dispatch")
+	fake.Set(2)
+	t.Assert(SchedWaitRuns(sched, "slow", 2, 500), "allow second dispatch while first in flight")
+	match sched.Stats("slow") {
+		.Some(st) => {
+			t.Equal(st.skips, 0, "Allow policy never skips")
+			t.Assert(st.runs >= 2, "Allow policy dispatches concurrently")
+		}
+		.None => t.Fail("slow stats missing")
+	}
+	t.Assert(SchedWaitCounter(cSlow, 2, 1000), "both concurrent slow jobs complete")
+	t.Assert(SchedWaitIdle(sched, "slow", 1000), "all jobs drain")
+	sched.Stop()
+}
+
+fun SchedRaceWorker(sched: Scheduler, iters: I64, errs: Mutex[I64]) -> Bool {
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		match sched.RunNow("job") {
+			.Ok(_) => {}
+			.Err(_) => {
+				ok = false
+				SchedBump(errs)
+			}
+		}
+		match sched.Stats("job") {
+			.Some(_) => {}
+			.None => {
+				ok = false
+				SchedBump(errs)
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSchedulerConcurrentRunNowStatsStopRace(t: ^testing.Test) {
+	let counter = Mutex[I64].New(0)
+	var handlers: Map[String, JobFn] = [:]
+	handlers.Set("h", () => { SchedBump(counter) })
+	let fake = Mutex[I64].New(100)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 5 }, () => fake.Get())
+	t.AssertOk(sched.Schedule("job", "0 0 * * *", "h"))
+	t.AssertOk(sched.Start())
+	let errs = Mutex[I64].New(0)
+	var tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		tasks.Push(spawn SchedRaceWorker(sched, 50, errs))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "all 4 concurrent workers completed")
+	t.Equal(errs.Get(), 0, "zero RunNow/Stats errors under concurrency")
+	t.Assert(SchedWaitRuns(sched, "job", 200, 1000), "all 200 RunNow dispatches recorded")
+	t.Assert(SchedWaitCounter(counter, 200, 2000), "all 200 handler invocations completed")
+	t.Assert(SchedWaitIdle(sched, "job", 1000), "no in-flight jobs remain")
+	// Concurrent idempotent Stop from 4 coroutines.
+	var stopTasks: List[Task[Bool]] = []
+	var k: I64 = 0
+	for k < 4 {
+		stopTasks.Push(spawn {
+			sched.Stop()
+			sched.Stop()
+			sched.IsStopped()
+		})
+		k += 1
+	}
+	var allStopped = true
+	for task in stopTasks {
+		if !task.Join() {
+			allStopped = false
+		}
+	}
+	t.Assert(allStopped, "concurrent idempotent Stop succeeded")
+	t.Equal(errs.Get(), 0, "no errors after concurrent stop")
+}

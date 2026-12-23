@@ -1,0 +1,506 @@
+//! Lightweight coroutine scheduler backed by an explicit `Map[String, JobFn]` whitelist.
+//!
+//! No string reflection, dynamic evaluation, or user-supplied code loading is performed:
+//! scheduled tasks only reference handler names that already exist in the caller-provided map.
+
+import std.time
+
+/// Job callback type stored in the explicit whitelist registry.
+pub type JobFn = () -> Unit
+
+/// Policy applied when a task's previous run is still in flight.
+pub enum OverlapPolicy {
+	/// Skip the new occurrence and count it as a skip.
+	Skip
+	/// Allow concurrent executions of the same task.
+	Allow
+}
+
+def OverlapPolicy: ToString {
+	/// Returns the canonical policy name.
+	pub fun ToString(self) -> String {
+		match self {
+			.Skip => "skip"
+			.Allow => "allow"
+		}
+	}
+}
+
+/// Configuration for a [`Scheduler`].
+pub struct SchedulerOptions {
+	pub offsetSec: I64 = 0
+	pub overlap: OverlapPolicy = .Skip
+	pub pollMs: I64 = 20
+}
+
+/// Snapshot of a registered task's execution counters.
+pub struct TaskStats {
+	pub runs: I64
+	pub skips: I64
+	pub inFlight: I64
+	pub paused: Bool
+}
+
+struct SchedTask {
+	id: String
+	schedule: CronSchedule
+	handler: String
+	paused: Bool
+	nextDue: I64
+	inFlight: I64
+	runs: I64
+	skips: I64
+	overlap: OverlapPolicy
+	lastFiredSec: I64
+	hasFired: Bool
+}
+
+struct SchedState {
+	tasks: List[SchedTask]
+	index: Map[String, I64]
+	handlers: Map[String, JobFn]
+	started: Bool
+	stopped: Bool
+	loopDone: Bool
+	globalPaused: Bool
+}
+
+struct SchedulerInner {
+	mu: Mutex[SchedState]
+	stopCh: Channel[Unit]
+	doneCh: Channel[Unit]
+	opts: SchedulerOptions
+	clock: () -> I64
+}
+
+struct Dispatch {
+	taskId: String
+	job: JobFn
+}
+
+struct RunPlan {
+	code: I64
+	taskId: String
+	job: JobFn
+}
+
+/// A lightweight coroutine cron scheduler with explicit handler whitelist and overlap control.
+pub struct Scheduler {
+	inner: ^SchedulerInner
+}
+
+fun NextDueOrDisabled(schedule: CronSchedule, nowSec: I64) -> I64 {
+	match schedule.NextAfter(nowSec) {
+		.Ok(v) => v
+		.Err(_) => -1
+	}
+}
+
+fun DispatchJob(inner: ^SchedulerInner, taskId: String, job: JobFn) {
+	_ = spawn {
+		let res = recover { job() }
+		match res {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		inner.mu.With((st) => {
+			match (*st).index.Get(taskId) {
+				.Some(idx) => {
+					var t = (*st).tasks[idx]
+					if t.inFlight > 0 {
+						t.inFlight -= 1
+					}
+					(*st).tasks.Set(idx, t)
+				}
+				.None => {}
+			}
+			.()
+		})
+	}
+}
+
+fun CollectDue(inner: ^SchedulerInner, nowSec: I64) -> List[Dispatch] {
+	inner.mu.With((st) => {
+		var due = List[Dispatch].New()
+		if (*st).stopped || (*st).globalPaused { return due }
+		var i: I64 = 0
+		let n = (*st).tasks.Len()
+		for i < n {
+			var t = (*st).tasks[i]
+			if !t.paused && t.nextDue >= 0 && nowSec >= t.nextDue {
+				// Guard against wall-clock rollback: never re-fire or move backwards.
+				if t.hasFired && nowSec <= t.lastFiredSec {
+					t.nextDue = NextDueOrDisabled(t.schedule, t.lastFiredSec)
+				} else {
+					// Coalesce missed ticks (sleep/forward jump) into one dispatch anchored at now.
+					t.nextDue = NextDueOrDisabled(t.schedule, nowSec)
+					t.lastFiredSec = nowSec
+					t.hasFired = true
+					match (*st).handlers.Get(t.handler) {
+						.Some(job) => {
+							let allow = match t.overlap {
+								.Skip => t.inFlight == 0
+								.Allow => true
+							}
+							if allow {
+								t.inFlight += 1
+								t.runs += 1
+								due.Push(Dispatch{ taskId: t.id; job: job })
+							} else {
+								t.skips += 1
+							}
+						}
+						.None => {}
+					}
+				}
+				(*st).tasks.Set(i, t)
+			}
+			i += 1
+		}
+		due
+	})
+}
+
+fun RunSchedulerLoop(inner: ^SchedulerInner) {
+	var running = true
+	for running {
+		let nowSec = inner.clock()
+		let due = CollectDue(inner, nowSec)
+		var i: I64 = 0
+		let n = due.Len()
+		for i < n {
+			let d = due[i]
+			DispatchJob(inner, d.taskId, d.job)
+			i += 1
+		}
+		let pollMs = if inner.opts.pollMs < 1 { 1 } else { inner.opts.pollMs }
+		match inner.stopCh.RecvTimeoutMs(pollMs) {
+			.Ok(_) => {
+				running = false
+			}
+			.Closed => {
+				running = false
+			}
+			.Empty => {}
+		}
+	}
+	inner.mu.With((st) => {
+		(*st).loopDone = true
+		.()
+	})
+	var done = inner.doneCh
+	done.Close()
+}
+
+fun CreateScheduler(handlers: Map[String, JobFn], opts: SchedulerOptions, clock: () -> I64) -> Scheduler {
+	let state = SchedState{
+		tasks: List[SchedTask].New()
+		index: Map[String, I64].New()
+		handlers: handlers
+		started: false
+		stopped: false
+		loopDone: false
+		globalPaused: false
+	}
+	Scheduler{
+		inner: box SchedulerInner{
+			mu: Mutex[SchedState].New(state)
+			stopCh: Channel[Unit].New(0)
+			doneCh: Channel[Unit].New(0)
+			opts: opts
+			clock: clock
+		}
+	}
+}
+
+fun AddTask(sched: Scheduler, taskId: String, expr: String, handler: String, policy: OverlapPolicy) -> Unit ! CronError {
+	if taskId.Len() == 0 {
+		return .Err(CronError.Syntax("task id must not be empty"))
+	}
+	if handler.Len() == 0 {
+		return .Err(CronError.UnknownJob("handler name must not be empty"))
+	}
+	let inner = sched.inner
+	let schedule = try ParseWithOffset(expr, inner.opts.offsetSec)
+	let nowSec = inner.clock()
+	let nextDue = match schedule.NextAfter(nowSec) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let code = inner.mu.With((st) => {
+		if (*st).stopped { return 3 }
+		if (*st).index.Has(taskId) { return 1 }
+		if !(*st).handlers.Has(handler) { return 2 }
+		let idx = (*st).tasks.Len()
+		(*st).tasks.Push(SchedTask{
+			id: taskId
+			schedule: schedule
+			handler: handler
+			paused: false
+			nextDue: nextDue
+			inFlight: 0
+			runs: 0
+			skips: 0
+			overlap: policy
+			lastFiredSec: 0
+			hasFired: false
+		})
+		(*st).index.Set(taskId, idx)
+		0
+	})
+	if code == 1 {
+		return .Err(CronError.DuplicateJob("task already registered: " + taskId))
+	}
+	if code == 2 {
+		return .Err(CronError.UnknownJob("handler not registered: " + handler))
+	}
+	if code == 3 { return .Err(CronError.Closed("scheduler is stopped")) }
+	.Ok(.())
+}
+
+def Scheduler {
+	/// Creates an empty scheduler using the OS wall clock and default options.
+	pub fun New() -> Scheduler {
+		CreateScheduler(Map[String, JobFn].New(), SchedulerOptions{}, () => time.SystemTime.Now().UnixSeconds())
+	}
+
+	/// Creates a scheduler with a pre-populated handler whitelist and options.
+	pub fun NewWithHandlers(handlers: Map[String, JobFn], opts: SchedulerOptions) -> Scheduler {
+		CreateScheduler(handlers, opts, () => time.SystemTime.Now().UnixSeconds())
+	}
+
+	/// Creates a scheduler with an injected clock returning Unix seconds (for deterministic tests).
+	pub fun NewWithClock(handlers: Map[String, JobFn], opts: SchedulerOptions, clock: () -> I64) -> Scheduler {
+		CreateScheduler(handlers, opts, clock)
+	}
+
+	/// Registers a handler in the explicit whitelist map.
+	pub fun RegisterHandler(self, name: String, fn: JobFn) -> Unit ! CronError {
+		if name.Len() == 0 {
+			return .Err(CronError.Syntax("handler name must not be empty"))
+		}
+		let inner = self.inner
+		let closed = inner.mu.With((st) => {
+			if (*st).stopped { return true }
+			(*st).handlers.Set(name, fn)
+			false
+		})
+		if closed { return .Err(CronError.Closed("scheduler is stopped")) }
+		.Ok(.())
+	}
+
+	/// Registers `(taskId, expr, handler)` with the scheduler's default overlap policy.
+	pub fun Schedule(self, taskId: String, expr: String, handler: String) -> Unit ! CronError {
+		AddTask(self, taskId, expr, handler, self.inner.opts.overlap)
+	}
+
+	/// Registers `(id, expr, handlerName, policy)` with an explicit per-job overlap policy.
+	pub fun AddJob(self, taskId: String, expr: String, handler: String, policy: OverlapPolicy) -> Unit ! CronError {
+		AddTask(self, taskId, expr, handler, policy)
+	}
+
+	/// Starts the background scheduler coroutine. Idempotent while already running.
+	pub fun Start(self) -> Unit ! CronError {
+		let inner = self.inner
+		let nowSec = inner.clock()
+		let code = inner.mu.With((st) => {
+			if (*st).stopped { return 2 }
+			if (*st).started { return 1 }
+			(*st).started = true
+			var i: I64 = 0
+			let n = (*st).tasks.Len()
+			for i < n {
+				var t = (*st).tasks[i]
+				let anchor = if t.hasFired && nowSec < t.lastFiredSec { t.lastFiredSec } else { nowSec }
+				t.nextDue = NextDueOrDisabled(t.schedule, anchor)
+				(*st).tasks.Set(i, t)
+				i += 1
+			}
+			0
+		})
+		if code == 2 { return .Err(CronError.Closed("scheduler is stopped")) }
+		if code == 1 { return .Ok(.()) }
+		_ = spawn { RunSchedulerLoop(inner) }
+		.Ok(.())
+	}
+
+	/// Immediately triggers the task's handler asynchronously, honoring the overlap policy.
+	pub fun RunNow(self, taskId: String) -> Unit ! CronError {
+		let inner = self.inner
+		let plan = inner.mu.With((st) => {
+			if (*st).stopped { return RunPlan{ code: 3; taskId: ""; job: () => {} } }
+			match (*st).index.Get(taskId) {
+				.None => RunPlan{ code: 1; taskId: ""; job: () => {} }
+				.Some(idx) => {
+					var t = (*st).tasks[idx]
+					match (*st).handlers.Get(t.handler) {
+						.None => RunPlan{ code: 2; taskId: ""; job: () => {} }
+						.Some(job) => {
+							let allow = match t.overlap {
+								.Skip => t.inFlight == 0
+								.Allow => true
+							}
+							if !allow {
+								t.skips += 1
+								(*st).tasks.Set(idx, t)
+								RunPlan{ code: 4; taskId: ""; job: () => {} }
+							} else {
+								t.inFlight += 1
+								t.runs += 1
+								(*st).tasks.Set(idx, t)
+								RunPlan{ code: 0; taskId: t.id; job: job }
+							}
+						}
+					}
+				}
+			}
+		})
+		if plan.code == 1 {
+			return .Err(CronError.UnknownJob("task not registered: " + taskId))
+		}
+		if plan.code == 2 {
+			return .Err(CronError.UnknownJob("handler not registered for task: " + taskId))
+		}
+		if plan.code == 3 { return .Err(CronError.Closed("scheduler is stopped")) }
+		if plan.code == 0 {
+			DispatchJob(inner, plan.taskId, plan.job)
+		}
+		.Ok(.())
+	}
+
+	/// Pauses one task by ID. Idempotent.
+	pub fun Pause(self, taskId: String) -> Unit ! CronError {
+		let code = self.inner.mu.With((st) => {
+			match (*st).index.Get(taskId) {
+				.None => 1
+				.Some(idx) => {
+					var t = (*st).tasks[idx]
+					t.paused = true
+					(*st).tasks.Set(idx, t)
+					0
+				}
+			}
+		})
+		if code == 1 {
+			return .Err(CronError.UnknownJob("task not registered: " + taskId))
+		}
+		.Ok(.())
+	}
+
+	/// Resumes one paused task by ID and recomputes its next run from now.
+	pub fun Resume(self, taskId: String) -> Unit ! CronError {
+		let inner = self.inner
+		let nowSec = inner.clock()
+		let code = inner.mu.With((st) => {
+			match (*st).index.Get(taskId) {
+				.None => 1
+				.Some(idx) => {
+					var t = (*st).tasks[idx]
+					t.paused = false
+					let anchor = if t.hasFired && nowSec < t.lastFiredSec { t.lastFiredSec } else { nowSec }
+					t.nextDue = NextDueOrDisabled(t.schedule, anchor)
+					(*st).tasks.Set(idx, t)
+					0
+				}
+			}
+		})
+		if code == 1 {
+			return .Err(CronError.UnknownJob("task not registered: " + taskId))
+		}
+		.Ok(.())
+	}
+
+	/// Alias for [`Pause`].
+	pub fun PauseTask(self, taskId: String) -> Unit ! CronError {
+		self.Pause(taskId)
+	}
+
+	/// Alias for [`Resume`].
+	pub fun ResumeTask(self, taskId: String) -> Unit ! CronError {
+		self.Resume(taskId)
+	}
+
+	/// Globally pauses scheduling. Idempotent.
+	pub fun PauseAll(self) {
+		self.inner.mu.With((st) => {
+			(*st).globalPaused = true
+			.()
+		})
+	}
+
+	/// Globally resumes scheduling and recomputes every active task's next run from now.
+	pub fun ResumeAll(self) {
+		let inner = self.inner
+		let nowSec = inner.clock()
+		inner.mu.With((st) => {
+			(*st).globalPaused = false
+			var i: I64 = 0
+			let n = (*st).tasks.Len()
+			for i < n {
+				var t = (*st).tasks[i]
+				if !t.paused {
+					let anchor = if t.hasFired && nowSec < t.lastFiredSec { t.lastFiredSec } else { nowSec }
+					t.nextDue = NextDueOrDisabled(t.schedule, anchor)
+					(*st).tasks.Set(i, t)
+				}
+				i += 1
+			}
+			.()
+		})
+	}
+
+	/// Requests shutdown and waits for the scheduler loop to exit. Safe to call repeatedly.
+	pub fun Stop(self) {
+		let inner = self.inner
+		let action = inner.mu.With((st) => {
+			if (*st).stopped {
+				if (*st).started && !(*st).loopDone { return 2 }
+				return 0
+			}
+			(*st).stopped = true
+			if (*st).started && !(*st).loopDone { return 1 }
+			3
+		})
+		if action == 1 {
+			var ch = inner.stopCh
+			ch.Close()
+			_ = inner.doneCh.RecvTimeoutMs(300)
+		} else if action == 2 {
+			_ = inner.doneCh.RecvTimeoutMs(300)
+		}
+	}
+
+	/// Returns a snapshot of task counters, or `.None` for an unknown task ID.
+	pub fun Stats(self, taskId: String) -> ?TaskStats {
+		let out: ?TaskStats = self.inner.mu.With((st) => {
+			match (*st).index.Get(taskId) {
+				.None => .None
+				.Some(idx) => {
+					let t = (*st).tasks[idx]
+					.Some(TaskStats{
+						runs: t.runs
+						skips: t.skips
+						inFlight: t.inFlight
+						paused: t.paused
+					})
+				}
+			}
+		})
+		out
+	}
+
+	/// Returns `true` once `Stop` has been requested.
+	pub fun IsStopped(self) -> Bool {
+		self.inner.mu.With((st) => (*st).stopped)
+	}
+
+	/// Returns `true` once `Start` has launched the loop and it has not exited yet.
+	pub fun IsStarted(self) -> Bool {
+		self.inner.mu.With((st) => (*st).started && !(*st).loopDone)
+	}
+}
+
+/// Creates a scheduler with the OS wall clock (one-line convenience).
+pub fun NewScheduler(handlers: Map[String, JobFn], opts: SchedulerOptions) -> Scheduler {
+	Scheduler.NewWithHandlers(handlers, opts)
+}

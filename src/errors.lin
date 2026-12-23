@@ -1,0 +1,96 @@
+//! Structured error types shared by the cron parser, calendar evaluator, and scheduler.
+
+/// Classification of `cron` parse, schedule, and scheduler failures.
+pub enum CronErrorKind {
+	/// The expression, macro, field, step, or count was malformed.
+	Syntax
+	/// A numeric value fell outside its field domain (for example minute 60 or month 0).
+	OutOfRange
+	/// No matching calendar instant exists within the bounded 8-year search horizon.
+	Unreachable
+	/// A task ID was already registered on the scheduler.
+	DuplicateJob
+	/// A handler name or task ID was not present in the explicit registry.
+	UnknownJob
+	/// The scheduler has been stopped and no longer accepts new work.
+	Closed
+}
+
+def CronErrorKind: Eq {
+	/// Compares two error kinds by canonical name.
+	pub fun Eq(self, other: CronErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+def CronErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Syntax => "syntax"
+			.OutOfRange => "out of range"
+			.Unreachable => "unreachable"
+			.DuplicateJob => "duplicate job"
+			.UnknownJob => "unknown job"
+			.Closed => "closed"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+pub struct CronError {
+	pub kind: CronErrorKind
+	pub message: String
+}
+
+def CronError {
+	/// Creates a new error with `kind` and `message`.
+	@NoGC
+	pub fun New(kind: CronErrorKind, message: String) -> CronError {
+		CronError{ kind: kind; message: message }
+	}
+
+	/// Creates a `.Syntax` error.
+	@NoGC
+	pub fun Syntax(message: String) -> CronError {
+		CronError{ kind: .Syntax; message: message }
+	}
+
+	/// Creates an `.OutOfRange` error.
+	@NoGC
+	pub fun OutOfRange(message: String) -> CronError {
+		CronError{ kind: .OutOfRange; message: message }
+	}
+
+	/// Creates an `.Unreachable` error.
+	@NoGC
+	pub fun Unreachable(message: String) -> CronError {
+		CronError{ kind: .Unreachable; message: message }
+	}
+
+	/// Creates a `.DuplicateJob` error.
+	@NoGC
+	pub fun DuplicateJob(message: String) -> CronError {
+		CronError{ kind: .DuplicateJob; message: message }
+	}
+
+	/// Creates an `.UnknownJob` error.
+	@NoGC
+	pub fun UnknownJob(message: String) -> CronError {
+		CronError{ kind: .UnknownJob; message: message }
+	}
+
+	/// Creates a `.Closed` error.
+	@NoGC
+	pub fun Closed(message: String) -> CronError {
+		CronError{ kind: .Closed; message: message }
+	}
+}
+
+def CronError: ToString {
+	/// Formats this error as `"cron: <kind>: <message>"` (or `"cron: <kind>"` when empty).
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "cron: " + self.kind.ToString() }
+		"cron: " + self.kind.ToString() + ": " + self.message
+	}
+}

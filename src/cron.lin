@@ -1,0 +1,209 @@
+//! Immutable parsed cron schedule and deterministic calendar matching / next-run evaluation.
+
+import core.math
+
+const MAX_I64: I64 = 9223372036854775807
+
+/// Immutable parsed cron schedule: six `U64` bitsets plus fixed-offset timezone metadata.
+///
+/// A 5-field expression (`min hour dom mon dow`) only matches second `0`; a 6-field
+/// expression (`sec min hour dom mon dow`) matches the parsed seconds field.
+pub struct CronSchedule {
+	pub sec: U64 = 0
+	pub min: U64 = 0
+	pub hour: U32 = 0
+	pub dom: U32 = 0
+	pub mon: U16 = 0
+	pub dow: U8 = 0
+	pub offsetSec: I64 = 0
+	pub hasSeconds: Bool = false
+	pub domRestricted: Bool = false
+	pub dowRestricted: Bool = false
+}
+
+/// Tests whether bit `idx` is set in `mask`.
+@NoGC
+fun HasBit(mask: U64, idx: I64) -> Bool {
+	mask >> idx as U64 & 1 as U64 != 0 as U64
+}
+
+def CronSchedule {
+	/// Returns the fixed UTC offset in seconds used for local-time evaluation.
+	@NoGC
+	pub fun OffsetSec(self) -> I64 {
+		self.offsetSec
+	}
+
+	/// Returns `true` when this schedule was parsed from a 6-field expression.
+	@NoGC
+	pub fun HasSeconds(self) -> Bool {
+		self.hasSeconds
+	}
+
+	/// Evaluates standard cron `dom`/`dow` semantics for a local calendar date.
+	///
+	/// When both `dom` and `dow` are restricted (each does not cover its full domain),
+	/// a date matches if either matches (OR). When only one is restricted, only that
+	/// field applies. When neither is restricted, every day matches.
+	@NoGC
+	fun DateMatches(self, month: I64, day: I64, dow: I64) -> Bool {
+		if !HasBit(self.mon as U64, month) { return false }
+		let domOk = HasBit(self.dom as U64, day)
+		let dowOk = HasBit(self.dow as U64, dow)
+		if self.domRestricted && self.dowRestricted { return domOk || dowOk }
+		if self.domRestricted { return domOk }
+		if self.dowRestricted { return dowOk }
+		true
+	}
+
+	/// Finds the earliest matching second-of-day `>= startSod`, or `-1` if none remains today.
+	@NoGC
+	fun FindNextTime(self, startSod: I64) -> I64 {
+		let sh = startSod / 3600
+		let sm = startSod % 3600 / 60
+		let ss = startSod % 60
+		var h = sh
+		for h < 24 {
+			if HasBit(self.hour as U64, h) {
+				var m = if h == sh { sm } else { 0 }
+				for m < 60 {
+					if HasBit(self.min as U64, m) {
+						var s = if h == sh && m == sm { ss } else { 0 }
+						for s < 60 {
+							if HasBit(self.sec, s) { return h * 3600 + m * 60 + s }
+							s += 1
+						}
+					}
+					m += 1
+				}
+			}
+			h += 1
+		}
+		-1
+	}
+
+	/// Returns `true` when `unixSec` (UTC seconds) matches this schedule in its fixed offset.
+	pub fun MatchesAt(self, unixSec: I64) -> Bool {
+		let local = match unixSec.CheckedAdd(self.offsetSec) {
+			.Some(v) => v
+			.None => return false
+		}
+		let days = FloorDiv(local, 86400)
+		let sod = FloorMod(local, 86400)
+		let h = sod / 3600
+		let mi = sod % 3600 / 60
+		let s = sod % 60
+		if !HasBit(self.sec, s) || !HasBit(self.min as U64, mi) || !HasBit(self.hour as U64, h) {
+			return false
+		}
+		let d = CivilFromDays(days)
+		let dow = WeekdayFromDays(days)
+		self.DateMatches(d.month, d.day, dow)
+	}
+
+	/// Returns the earliest matching UTC instant strictly greater than `unixSec`.
+	///
+	/// The search horizon is capped at 8 years (covering leap years and `Feb 29` across
+	/// two 4-year cycles). Impossible dates such as `0 0 30 2 *` return `.Unreachable`
+	/// deterministically instead of looping forever.
+	pub fun NextAfter(self, unixSec: I64) -> I64 ! CronError {
+		let local = match unixSec.CheckedAdd(self.offsetSec) {
+			.Some(v) => v
+			.None => return .Err(CronError.Unreachable("timestamp overflows local time"))
+		}
+		if local == MAX_I64 { return .Err(CronError.Unreachable("timestamp overflow")) }
+		let start = local + 1
+		var day = FloorDiv(start, 86400)
+		var sod = FloorMod(start, 86400)
+		let maxDays: I64 = 8 * 366 + 2
+		var scanned: I64 = 0
+		for scanned <= maxDays {
+			let d = CivilFromDays(day)
+			let dow = WeekdayFromDays(day)
+			if self.DateMatches(d.month, d.day, dow) {
+				let tod = self.FindNextTime(sod)
+				if tod >= 0 {
+					let daySec = match day.CheckedMul(86400) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("day timestamp overflow"))
+					}
+					let localSec = match daySec.CheckedAdd(tod) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("local timestamp overflow"))
+					}
+					let utcSec = match localSec.CheckedSub(self.offsetSec) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("UTC timestamp overflow"))
+					}
+					return .Ok(utcSec)
+				}
+			}
+			day = match day.CheckedAdd(1) {
+				.Some(v) => v
+				.None => return .Err(CronError.Unreachable("day overflow"))
+			}
+			sod = 0
+			scanned += 1
+		}
+		.Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+	}
+
+	/// Returns the next `count` strictly increasing matching UTC instants after `unixSec`.
+	pub fun NextN(self, unixSec: I64, count: I64) -> List[I64] ! CronError {
+		if count < 0 { return .Err(CronError.OutOfRange("count must be non-negative")) }
+		if count > 1000000 {
+			return .Err(CronError.OutOfRange("count exceeds pre-allocation budget of 1000000"))
+		}
+		var out = List[I64].WithCapacity(count)
+		if count == 0 { return .Ok(out) }
+		var cursor = unixSec
+		var i: I64 = 0
+		for i < count {
+			let nxt = try self.NextAfter(cursor)
+			out.Push(nxt)
+			cursor = nxt
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+/// Convenience namespace for one-shot cron parsing and evaluation.
+pub struct Cron {}
+
+def Cron {
+	/// Parses an expression with UTC (`offsetSec = 0`).
+	pub fun Parse(expr: String) -> CronSchedule ! CronError {
+		ParseScheduleWith(expr, 0)
+	}
+
+	/// Parses an expression with a fixed UTC offset in seconds (for example `28800` for UTC+8).
+	pub fun ParseWithOffset(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
+		ParseScheduleWith(expr, offsetSec)
+	}
+
+	/// Alias for [`ParseWithOffset`].
+	pub fun ParseWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
+		ParseScheduleWith(expr, offsetSec)
+	}
+
+	/// Parses `expr` (UTC) and returns the first matching UTC instant strictly after `unixSec`.
+	pub fun NextAfter(expr: String, unixSec: I64) -> I64 ! CronError {
+		let schedule = try ParseScheduleWith(expr, 0)
+		schedule.NextAfter(unixSec)
+	}
+
+	/// Parses `expr` (UTC) and returns the next `count` matching UTC instants after `unixSec`.
+	pub fun NextN(expr: String, unixSec: I64, count: I64) -> List[I64] ! CronError {
+		let schedule = try ParseScheduleWith(expr, 0)
+		schedule.NextN(unixSec, count)
+	}
+
+	/// Parses `expr` (UTC) and reports whether `unixSec` matches; parse errors yield `false`.
+	pub fun MatchesAt(expr: String, unixSec: I64) -> Bool {
+		match ParseScheduleWith(expr, 0) {
+			.Ok(schedule) => schedule.MatchesAt(unixSec)
+			.Err(_) => false
+		}
+	}
+}

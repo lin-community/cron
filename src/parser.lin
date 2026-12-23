@@ -1,0 +1,409 @@
+//! Cron expression parser: 5/6 fields, `*`, lists, ranges, steps, names, and macros.
+
+const MAX_EXPR_BYTES: I64 = 512
+const MAX_FIELDS: I64 = 6
+
+/// Domain of one cron field.
+enum FieldKind {
+	Second
+	Minute
+	Hour
+	DayOfMonth
+	Month
+	DayOfWeek
+}
+
+def FieldKind {
+	@NoGC
+	fun Min(self) -> I64 {
+		match self {
+			.Second => 0
+			.Minute => 0
+			.Hour => 0
+			.DayOfMonth => 1
+			.Month => 1
+			.DayOfWeek => 0
+		}
+	}
+
+	@NoGC
+	fun Max(self) -> I64 {
+		match self {
+			.Second => 59
+			.Minute => 59
+			.Hour => 23
+			.DayOfMonth => 31
+			.Month => 12
+			.DayOfWeek => 7
+		}
+	}
+
+	@NoGC
+	fun Label(self) -> String {
+		match self {
+			.Second => "second"
+			.Minute => "minute"
+			.Hour => "hour"
+			.DayOfMonth => "day-of-month"
+			.Month => "month"
+			.DayOfWeek => "day-of-week"
+		}
+	}
+
+	@NoGC
+	fun IsMonth(self) -> Bool {
+		match self {
+			.Month => true
+			_ => false
+		}
+	}
+
+	@NoGC
+	fun IsDow(self) -> Bool {
+		match self {
+			.DayOfWeek => true
+			_ => false
+		}
+	}
+}
+
+@NoGC
+fun IsAsciiSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@NoGC
+fun IsDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@NoGC
+fun AsciiUpper(b: U8) -> U8 {
+	if b >= b'a' && b <= b'z' { return b - 32 as U8 }
+	b
+}
+
+/// Tokenizes an expression on ASCII whitespace, enforcing the byte and field_count budgets.
+fun TokenizeFields(expr: String) -> List[String] ! CronError {
+	if expr.Len() > MAX_EXPR_BYTES {
+		return .Err(CronError.Syntax("expression exceeds " + MAX_EXPR_BYTES.ToString() + " bytes"))
+	}
+	let bytes = expr.Bytes()
+	let n = bytes.Len()
+	var tokens: List[String] = []
+	var i: I64 = 0
+	for i < n && IsAsciiSpace(bytes[i]) {
+		i += 1
+	}
+	for i < n {
+		let start = i
+		for i < n && !IsAsciiSpace(bytes[i]) {
+			i += 1
+		}
+		if tokens.Len() >= MAX_FIELDS + 2 {
+			return .Err(CronError.Syntax("too many fields"))
+		}
+		tokens.Push(String.FromBytes(bytes[start..i]))
+		for i < n && IsAsciiSpace(bytes[i]) {
+			i += 1
+		}
+	}
+	if tokens.Len() == 0 { return .Err(CronError.Syntax("empty expression")) }
+	.Ok(tokens)
+}
+
+/// Parses a non-negative decimal integer in `bytes[start..end]` with a small overflow cap.
+fun ParseSmallInt(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> I64 ! CronError {
+	if start >= end {
+		return .Err(CronError.Syntax("empty number in " + kind.Label()))
+	}
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let b = bytes[i]
+		if !IsDigitByte(b) {
+			return .Err(CronError.Syntax("non-digit in " + kind.Label()))
+		}
+		if acc > 100000 {
+			return .Err(CronError.OutOfRange("number too large in " + kind.Label()))
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Ok(acc)
+}
+
+/// Matches a 3-letter English month abbreviation (`JAN..DEC`) case-insensitively.
+@NoGC
+fun MatchMonthName(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	if end - start != 3 { return -1 }
+	let names: Slice[U8] = b"JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
+	let b0 = AsciiUpper(bytes[start])
+	let b1 = AsciiUpper(bytes[start + 1])
+	let b2 = AsciiUpper(bytes[start + 2])
+	var i: I64 = 0
+	for i < 12 {
+		let off = i * 3
+		if names[off] == b0 && names[off + 1] == b1 && names[off + 2] == b2 {
+			return i + 1
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Matches a 3-letter English weekday abbreviation (`SUN..SAT`) case-insensitively.
+@NoGC
+fun MatchDowName(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	if end - start != 3 { return -1 }
+	let names: Slice[U8] = b"SUNMONTUEWEDTHUFRISAT"
+	let b0 = AsciiUpper(bytes[start])
+	let b1 = AsciiUpper(bytes[start + 1])
+	let b2 = AsciiUpper(bytes[start + 2])
+	var i: I64 = 0
+	for i < 7 {
+		let off = i * 3
+		if names[off] == b0 && names[off + 1] == b1 && names[off + 2] == b2 { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Parses one value (number or allowed name), bounds-checks it, and preserves `7` for dow ranges.
+fun ParseAtom(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> I64 ! CronError {
+	if start >= end {
+		return .Err(CronError.Syntax("empty value in " + kind.Label()))
+	}
+	if kind.IsMonth() {
+		let named = MatchMonthName(bytes, start, end)
+		if named >= 0 { return .Ok(named) }
+	} else if kind.IsDow() {
+		let named = MatchDowName(bytes, start, end)
+		if named >= 0 { return .Ok(named) }
+	}
+	let raw = try ParseSmallInt(bytes, start, end, kind)
+	if raw < kind.Min() || raw > kind.Max() {
+		return .Err(CronError.OutOfRange(kind.Label() + " value " + raw.ToString() + " outside " + kind.Min().ToString() + ".." + kind.Max().ToString()))
+	}
+	.Ok(raw)
+}
+
+/// Computes the bit for value `v`, mapping weekday `7` onto Sunday (`0`).
+@NoGC
+fun BitFor(v: I64, kind: FieldKind) -> U64 {
+	var idx = v
+	if kind.IsDow() && idx == 7 {
+		idx = 0
+	}
+	1 as U64 << idx as U64
+}
+
+/// Parses one comma-separated item (base[/step]) into a field bitmask.
+fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! CronError {
+	if start >= end {
+		return .Err(CronError.Syntax("empty list item in " + kind.Label()))
+	}
+	// Locate the single optional '/'.
+	var slash: I64 = -1
+	var i = start
+	for i < end {
+		if bytes[i] == b'/' {
+			if slash >= 0 {
+				return .Err(CronError.Syntax("multiple '/' in " + kind.Label()))
+			}
+			slash = i
+		}
+		i += 1
+	}
+	let baseEnd = if slash >= 0 { slash } else { end }
+	if slash >= 0 {
+		let stepStart = slash + 1
+		if stepStart >= end {
+			return .Err(CronError.Syntax("empty step in " + kind.Label()))
+		}
+		var j = stepStart
+		for j < end {
+			if !IsDigitByte(bytes[j]) {
+				return .Err(CronError.Syntax("non-numeric step in " + kind.Label()))
+			}
+			j += 1
+		}
+	}
+	var step: I64 = 1
+	if slash >= 0 {
+		let parsedStep = try ParseSmallInt(bytes, slash + 1, end, kind)
+		if parsedStep <= 0 {
+			return .Err(CronError.Syntax("step must be positive in " + kind.Label()))
+		}
+		step = parsedStep
+	}
+	// Star base.
+	if baseEnd - start == 1 && bytes[start] == b'*' {
+		let lo = kind.Min()
+		let hi = kind.Max()
+		var mask: U64 = 0
+		var v = lo
+		for v <= hi {
+			mask = mask | BitFor(v, kind)
+			v += step
+		}
+		return .Ok(mask)
+	}
+	// Range base.
+	var dash: I64 = -1
+	var k = start
+	for k < baseEnd {
+		if bytes[k] == b'-' {
+			if dash >= 0 {
+				return .Err(CronError.Syntax("multiple '-' in " + kind.Label()))
+			}
+			dash = k
+		}
+		k += 1
+	}
+	if dash >= 0 {
+		if dash == start || dash + 1 >= baseEnd {
+			return .Err(CronError.Syntax("malformed range in " + kind.Label()))
+		}
+		var lo = try ParseAtom(bytes, start, dash, kind)
+		var hi = try ParseAtom(bytes, dash + 1, baseEnd, kind)
+		// Allow MON-SUN as 1..7 (Sunday ending a weekday range).
+		if kind.IsDow() && hi == 0 && lo > 0 {
+			hi = 7
+		}
+		if lo > hi {
+			return .Err(CronError.Syntax("range start exceeds end in " + kind.Label()))
+		}
+		var mask: U64 = 0
+		var v = lo
+		for v <= hi {
+			mask = mask | BitFor(v, kind)
+			v += step
+		}
+		return .Ok(mask)
+	}
+	// Single value (optionally stepped like `5/15` meaning 5 through max every 15).
+	let single = try ParseAtom(bytes, start, baseEnd, kind)
+	if slash < 0 { return .Ok(BitFor(single, kind)) }
+	let hi = kind.Max()
+	var mask: U64 = 0
+	var v = single
+	for v <= hi {
+		mask = mask | BitFor(v, kind)
+		v += step
+	}
+	.Ok(mask)
+}
+
+/// Parses a full field string (comma-separated items) into a bitmask.
+fun ParseField(field: String, kind: FieldKind) -> U64 ! CronError {
+	let bytes = field.Bytes()
+	let n = bytes.Len()
+	if n == 0 { return .Err(CronError.Syntax("empty " + kind.Label() + " field")) }
+	var mask: U64 = 0
+	var start: I64 = 0
+	var done = false
+	for !done {
+		var end = start
+		for end < n && bytes[end] != b',' {
+			end += 1
+		}
+		if end == start {
+			return .Err(CronError.Syntax("empty list item in " + kind.Label()))
+		}
+		let itemMask = try ParseItem(bytes, start, end, kind)
+		mask = mask | itemMask
+		if end == n {
+			done = true
+		} else {
+			start = end + 1
+			if start >= n {
+				return .Err(CronError.Syntax("trailing comma in " + kind.Label()))
+			}
+		}
+	}
+	.Ok(mask)
+}
+
+/// Expands a supported `@macro` token into its canonical field list.
+fun ExpandMacro(name: String) -> List[String] ! CronError {
+	if name == "@hourly" { return .Ok(["0", "*", "*", "*", "*"]) }
+	if name == "@daily" || name == "@midnight" {
+		return .Ok(["0", "0", "*", "*", "*"])
+	}
+	if name == "@weekly" { return .Ok(["0", "0", "*", "*", "0"]) }
+	if name == "@monthly" { return .Ok(["0", "0", "1", "*", "*"]) }
+	if name == "@yearly" || name == "@annually" {
+		return .Ok(["0", "0", "1", "1", "*"])
+	}
+	.Err(CronError.Syntax("unsupported macro: " + name))
+}
+
+/// Internal parse implementation shared by top-level and `Cron.*` convenience entries.
+fun ParseScheduleWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
+	let tokens = try TokenizeFields(expr)
+	var fields = tokens
+	if tokens[0].StartsWith("@") {
+		if tokens.Len() != 1 {
+			return .Err(CronError.Syntax("macro must be the only token"))
+		}
+		fields = try ExpandMacro(tokens[0])
+	}
+	var hasSeconds = false
+	if fields.Len() == 5 {
+		hasSeconds = false
+	} else if fields.Len() == 6 {
+		hasSeconds = true
+	} else {
+		return .Err(CronError.Syntax("expected 5 or 6 fields, got " + fields.Len().ToString()))
+	}
+	var secMask: U64 = 1
+	var minMask: U64 = 0
+	var hourMask: U64 = 0
+	var domMask: U64 = 0
+	var monMask: U64 = 0
+	var dowMask: U64 = 0
+	if hasSeconds {
+		secMask = try ParseField(fields[0], .Second)
+		minMask = try ParseField(fields[1], .Minute)
+		hourMask = try ParseField(fields[2], .Hour)
+		domMask = try ParseField(fields[3], .DayOfMonth)
+		monMask = try ParseField(fields[4], .Month)
+		dowMask = try ParseField(fields[5], .DayOfWeek)
+	} else {
+		minMask = try ParseField(fields[0], .Minute)
+		hourMask = try ParseField(fields[1], .Hour)
+		domMask = try ParseField(fields[2], .DayOfMonth)
+		monMask = try ParseField(fields[3], .Month)
+		dowMask = try ParseField(fields[4], .DayOfWeek)
+	}
+	let allDom: U64 = 0xFFFFFFFE as U64 // bits 1..31
+	let allDow: U64 = 0x7F as U64 // bits 0..6
+	.Ok(CronSchedule{
+		sec: secMask
+		min: minMask
+		hour: hourMask as U32
+		dom: domMask as U32
+		mon: monMask as U16
+		dow: dowMask as U8
+		offsetSec: offsetSec
+		hasSeconds: hasSeconds
+		domRestricted: domMask != allDom
+		dowRestricted: dowMask != allDow
+	})
+}
+
+/// Parses a 5-field or 6-field cron expression with a fixed UTC offset in seconds.
+pub fun ParseWithOffset(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
+	ParseScheduleWith(expr, offsetSec)
+}
+
+/// Alias for [`ParseWithOffset`].
+pub fun ParseWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
+	ParseScheduleWith(expr, offsetSec)
+}
+
+/// Parses a cron expression using UTC (`offsetSec = 0`).
+pub fun Parse(expr: String) -> CronSchedule ! CronError {
+	ParseScheduleWith(expr, 0)
+}

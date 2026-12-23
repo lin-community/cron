@@ -1,0 +1,90 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchParse5Field(b: ^testing.Bench) {
+	let samples: List[String] = ["*/5 * * * *", "0 9-17 * * MON-FRI", "15,45 0,12 1 JAN,JUL *", "0 0 13 * 5", "30 8-18 * * 1-5", "0 0 29 2 *", "10-50/10 */2 * * *", "59 23 31 12 *"]
+	let counter = box (0 as I64)
+	b.Iter(() => {
+		let idx = *counter % 8
+		*counter = *counter + 1
+		let s = samples[idx]
+		let sc = match Parse(s) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench parse failed: " + e.ToString())
+		}
+		b.Keep(sc)
+	})
+	b.Keep(*counter)
+}
+
+@Bench
+fun BenchNextAfterComplex(b: ^testing.Bench) {
+	let exprs: List[String] = ["0,15,30,45 9-17 * * MON-FRI", "*/7 8-20 1-15 JAN-MAR *", "0 0 29 2 *", "5-55/10 8-18 * * 1-5"]
+	let schedules: List[CronSchedule] = []
+	var si: I64 = 0
+	for si < exprs.Len() {
+		let sc = match Parse(exprs[si]) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench complex parse failed: " + e.ToString())
+		}
+		schedules.Push(sc)
+		si += 1
+	}
+	let bases: List[I64] = [1735689600, 1704067200, 1709164800, 1748736000, 1767225600, 1719792000, 1735689601, 1751328000]
+	let counter = box (0 as I64)
+	b.Iter(() => {
+		let k = *counter
+		*counter = k + 1
+		let sc = schedules[k % schedules.Len()]
+		let base = bases[k % bases.Len()]
+		let nxt = match sc.NextAfter(base) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench NextAfter failed: " + e.ToString())
+		}
+		b.Keep(nxt)
+	})
+	b.Keep(*counter)
+}
+
+@Bench
+fun BenchNext100Occurrences(b: ^testing.Bench) {
+	let sc = match Parse("*/7 8-20 * * MON-FRI") {
+		.Ok(v) => v
+		.Err(e) => panic ("bench Next100 parse failed: " + e.ToString())
+	}
+	let bases: List[I64] = [1735689600, 1704067200, 1719792000, 1767225600]
+	let counter = box (0 as I64)
+	b.Iter(() => {
+		let k = *counter
+		*counter = k + 1
+		let base = bases[k % bases.Len()]
+		let occ = match sc.NextN(base, 100) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench NextN failed: " + e.ToString())
+		}
+		if occ.Len() != 100 {
+			panic "bench NextN returned wrong count"
+		}
+		b.Keep(occ[99])
+	})
+	b.Keep(*counter)
+}
+
+@Bench
+fun BenchMatchesAt(b: ^testing.Bench) {
+	let sc = match Parse("*/5 8-18 * * MON-FRI") {
+		.Ok(v) => v
+		.Err(e) => panic ("bench MatchesAt parse failed: " + e.ToString())
+	}
+	let stamps: List[I64] = [1735689600, 1735700400, 1735722000, 1735804800, 1735880400, 1719792000, 1709164800, 1767225600]
+	let counter = box (0 as I64)
+	b.Iter(() => {
+		let k = *counter
+		*counter = k + 1
+		let hit = sc.MatchesAt(stamps[k % stamps.Len()])
+		b.Keep(if hit { 1 } else { 0 })
+	})
+	b.Keep(*counter)
+}

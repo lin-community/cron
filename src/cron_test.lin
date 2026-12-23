@@ -1,0 +1,288 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun CronTestParseOk(t: ^testing.Test, expr: String) -> CronSchedule {
+	match Parse(expr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("expected parse ok for '" + expr + "': " + e.ToString())
+			CronSchedule{}
+		}
+	}
+}
+
+fun CronTestNext(t: ^testing.Test, s: CronSchedule, from: I64) -> I64 {
+	match s.NextAfter(from) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("expected NextAfter ok: " + e.ToString())
+			-1
+		}
+	}
+}
+
+fun CronTestAssertParseErr(t: ^testing.Test, expr: String, kind: CronErrorKind) {
+	match Parse(expr) {
+		.Ok(_) => t.Fail("expected parse error " + kind.ToString() + " for '" + expr + "'")
+		.Err(e) => t.Equal(e.kind, kind)
+	}
+}
+
+fun CronTestAssertNextErr(t: ^testing.Test, expr: String, from: I64, kind: CronErrorKind) {
+	match Parse(expr) {
+		.Ok(s) => match s.NextAfter(from) {
+			.Ok(v) => t.Fail("expected NextAfter error for '" + expr + "', got " + v.ToString())
+			.Err(e) => t.Equal(e.kind, kind)
+		}
+		.Err(e) => t.Fail("expected parse ok before NextAfter error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestCronSyntaxStepRangeListAndNames(t: ^testing.Test) {
+	let everyMinute = CronTestParseOk(t, "* * * * *")
+	t.Assert(everyMinute.MatchesAt(0), "1970-01-01 00:00 matches * * * * *")
+	t.Assert(!everyMinute.MatchesAt(1), "5-field cron requires second 0")
+	t.Equal(CronTestNext(t, everyMinute, 0), 60, "next minute after epoch")
+	let everySecond = CronTestParseOk(t, "* * * * * *")
+	t.Assert(everySecond.HasSeconds(), "6-field has seconds")
+	t.Assert(everySecond.MatchesAt(0) && everySecond.MatchesAt(1), "every second matches")
+	t.Equal(CronTestNext(t, everySecond, 0), 1, "next second after epoch")
+	t.Equal(everySecond.OffsetSec(), 0, "default UTC offset")
+
+	let stepped = CronTestParseOk(t, "*/15 * * * *")
+	t.Assert(stepped.MatchesAt(0), "minute 0 via */15")
+	t.Assert(stepped.MatchesAt(900), "minute 15")
+	t.Assert(stepped.MatchesAt(2700), "minute 45")
+	t.Assert(!stepped.MatchesAt(60), "minute 1 excluded")
+	t.Equal(CronTestNext(t, stepped, 0), 900, "step 15 next after 0")
+
+	let ranged = CronTestParseOk(t, "5-10 * * * *")
+	t.Assert(ranged.MatchesAt(300), "minute 5 in range")
+	t.Assert(ranged.MatchesAt(600), "minute 10 in range")
+	t.Assert(!ranged.MatchesAt(240), "minute 4 before range")
+	t.Assert(!ranged.MatchesAt(660), "minute 11 after range")
+
+	let listed = CronTestParseOk(t, "1,3,5 * * * *")
+	t.Assert(listed.MatchesAt(60) && listed.MatchesAt(180) && listed.MatchesAt(300), "list minutes")
+	t.Assert(!listed.MatchesAt(120), "minute 2 not in list")
+
+	let combined = CronTestParseOk(t, "0-10/2 * * * *")
+	t.Assert(combined.MatchesAt(0) && combined.MatchesAt(120) && combined.MatchesAt(240), "range step even minutes")
+	t.Assert(!combined.MatchesAt(60), "range step excludes odd minute")
+
+	let monthName = CronTestParseOk(t, "0 0 1 JAN *")
+	t.Assert(monthName.MatchesAt(1735689600), "2025-01-01 00:00 matches 1 JAN")
+	t.Assert(!monthName.MatchesAt(1735862400), "2025-01-03 not day 1")
+	let lowerMonth = CronTestParseOk(t, "0 0 1 jan *")
+	t.Assert(lowerMonth.MatchesAt(1735689600), "lowercase month name accepted")
+
+	let sunday = CronTestParseOk(t, "0 0 * * SUN")
+	t.Assert(sunday.MatchesAt(259200), "1970-01-04 is Sunday")
+	let sundaySeven = CronTestParseOk(t, "0 0 * * 7")
+	t.Assert(sundaySeven.MatchesAt(259200), "dow 7 is Sunday")
+	t.Assert(!sundaySeven.MatchesAt(172800), "1970-01-03 Saturday excluded")
+	let weekdays = CronTestParseOk(t, "0 0 * * MON-FRI")
+	t.Assert(weekdays.MatchesAt(518400), "1970-01-07 Wednesday in MON-FRI")
+	t.Assert(!weekdays.MatchesAt(172800), "Saturday outside MON-FRI")
+	let weekdayNames = CronTestParseOk(t, "0 0 * * mon-fri")
+	t.Assert(weekdayNames.MatchesAt(518400), "lowercase weekday range accepted")
+
+	let secSchedule = CronTestParseOk(t, "30 0 0 * * *")
+	t.Assert(secSchedule.MatchesAt(30), "second 30 matches")
+	t.Assert(!secSchedule.MatchesAt(31), "second 31 rejected")
+	t.Equal(CronTestNext(t, secSchedule, 0), 30, "next at second 30")
+	t.Equal(CronTestNext(t, secSchedule, 30), 86430, "next day second 30")
+}
+
+@Test
+fun TestCronMacros(t: ^testing.Test) {
+	let hourly = CronTestParseOk(t, "@hourly")
+	t.Assert(hourly.MatchesAt(0), "@hourly matches on the hour")
+	t.Equal(CronTestNext(t, hourly, 0), 3600, "@hourly next hour")
+
+	let daily = CronTestParseOk(t, "@daily")
+	t.Assert(daily.MatchesAt(0), "@daily matches midnight")
+	t.Equal(CronTestNext(t, daily, 0), 86400, "@daily next midnight")
+
+	let midnight = CronTestParseOk(t, "@midnight")
+	t.Assert(midnight.MatchesAt(0), "@midnight matches midnight")
+
+	let weekly = CronTestParseOk(t, "@weekly")
+	t.Equal(CronTestNext(t, weekly, 0), 259200, "@weekly next Sunday")
+
+	let monthly = CronTestParseOk(t, "@monthly")
+	t.Equal(CronTestNext(t, monthly, 0), 2678400, "@monthly next month start")
+
+	let yearly = CronTestParseOk(t, "@yearly")
+	t.Equal(CronTestNext(t, yearly, 0), 31536000, "@yearly next year start")
+	let annually = CronTestParseOk(t, "@annually")
+	t.Equal(CronTestNext(t, annually, 0), 31536000, "@annually alias")
+}
+
+@Test
+fun TestCronCrossYearMonthAndLeapDay(t: ^testing.Test) {
+	let leap = CronTestParseOk(t, "0 0 29 2 *")
+	t.Equal(CronTestNext(t, leap, 1709078400), 1709164800, "2024-02-29 found from Feb 28")
+	t.Equal(CronTestNext(t, leap, 1709164800), 1835395200, "2028-02-29 after 2024-02-29")
+	t.Equal(CronTestNext(t, leap, 1835395200), 1961625600, "2032-02-29 after 2028-02-29")
+	t.Assert(leap.MatchesAt(1709164800) && leap.MatchesAt(1835395200), "leap days match")
+
+	let yearly = CronTestParseOk(t, "0 0 1 1 *")
+	t.Equal(CronTestNext(t, yearly, 1735689600), 1767225600, "cross-year to 2026-01-01")
+	t.Equal(CronTestNext(t, yearly, 1704067140), 1704067200, "cross-year from 2023-12-31 23:59")
+
+	let monthly = CronTestParseOk(t, "0 0 1 * *")
+	t.Equal(CronTestNext(t, monthly, 1735689600), 1738368000, "cross-month to 2025-02-01")
+}
+
+@Test
+fun TestCronOffsetSecFixedTimezone(t: ^testing.Test) {
+	let beijing = match ParseWithOffset("0 9 * * *", 28800) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("parse with offset: " + e.ToString())
+			CronSchedule{}
+		}
+	}
+	t.Equal(beijing.OffsetSec(), 28800, "offset stored")
+	match ParseWith("0 9 * * *", 28800) {
+		.Ok(s) => t.Equal(s.OffsetSec(), 28800, "ParseWith alias keeps offset")
+		.Err(e) => t.Fail("ParseWith alias failed: " + e.ToString())
+	}
+	match Cron.ParseWithOffset("0 0 * * *", 28800) {
+		.Ok(s) => t.Assert(s.MatchesAt(57600), "Cron.ParseWithOffset local midnight UTC+8")
+		.Err(e) => t.Fail("Cron.ParseWithOffset failed: " + e.ToString())
+	}
+	t.Assert(beijing.MatchesAt(1735693200), "2025-01-01 01:00Z is 09:00 Beijing")
+	t.Assert(!beijing.MatchesAt(1735689600), "2025-01-01 00:00Z is 08:00 Beijing")
+	t.Equal(CronTestNext(t, beijing, 1735689600), 1735693200, "next 09:00 Beijing")
+	t.Equal(CronTestNext(t, beijing, 1735693200), 1735779600, "following 09:00 Beijing")
+
+	let negative = match ParseWith("0 0 * * *", -18000) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("parse negative offset: " + e.ToString())
+			CronSchedule{}
+		}
+	}
+	t.Equal(CronTestNext(t, negative, 0), 18000, "local midnight UTC-5 is 05:00Z")
+	t.Assert(negative.MatchesAt(18000), "matches local midnight")
+	t.Assert(!negative.MatchesAt(86400), "not UTC midnight")
+}
+
+@Test
+fun TestCronDomDowOrSemantics(t: ^testing.Test) {
+	let both = CronTestParseOk(t, "0 0 13 * 5")
+	t.Assert(both.MatchesAt(1735862400), "2025-01-03 Friday matches via dow")
+	t.Assert(both.MatchesAt(1736726400), "2025-01-13 13th matches via dom")
+	t.Assert(!both.MatchesAt(1736812800), "2025-01-14 Tuesday not 13th")
+	t.Equal(CronTestNext(t, both, 1735689600), 1735862400, "OR picks earlier Friday")
+	t.Equal(CronTestNext(t, both, 1735862400), 1736467200, "OR picks next Friday Jan 10")
+	t.Equal(CronTestNext(t, both, 1736467200), 1736726400, "OR picks 13th after Jan 10 Friday")
+
+	let domOnly = CronTestParseOk(t, "0 0 13 * *")
+	t.Assert(domOnly.MatchesAt(1736726400), "dom-only matches 13th")
+	t.Assert(!domOnly.MatchesAt(1735862400), "dom-only ignores Friday")
+	let dowOnly = CronTestParseOk(t, "0 0 * * 5")
+	t.Assert(dowOnly.MatchesAt(1735862400), "dow-only matches Friday")
+	t.Assert(!dowOnly.MatchesAt(1736726400), "dow-only ignores 13th Monday")
+	let neither = CronTestParseOk(t, "0 0 * * *")
+	t.Assert(neither.MatchesAt(1736812800), "both wildcards match any day")
+}
+
+@Test
+fun TestCronNamespaceAndNextN(t: ^testing.Test) {
+	let sched = t.AssertOk(Cron.Parse("*/10 * * * *"))
+	let occ = t.AssertOk(sched.NextN(0, 3))
+	t.Equal(occ.Len(), 3, "NextN count")
+	t.Equal(occ[0], 600, "first */10 occurrence")
+	t.Equal(occ[1], 1200, "second */10 occurrence")
+	t.Equal(occ[2], 1800, "third */10 occurrence")
+	t.Equal(t.AssertOk(Cron.NextAfter("0 * * * *", 0)), 3600, "Cron.NextAfter convenience")
+	let occ2 = t.AssertOk(Cron.NextN("0 * * * *", 0, 2))
+	t.Equal(occ2[1], 7200, "Cron.NextN convenience")
+	t.Assert(Cron.MatchesAt("0 * * * *", 3600), "Cron.MatchesAt true")
+	t.Assert(!Cron.MatchesAt("0 * * * *", 3601), "Cron.MatchesAt false")
+	t.Assert(!Cron.MatchesAt("not a cron", 0), "Cron.MatchesAt parse failure false")
+	let empty = t.AssertOk(sched.NextN(0, 0))
+	t.Equal(empty.Len(), 0, "NextN zero returns empty")
+}
+
+@Test
+fun TestCronAdversarialInvalidAndUnreachable(t: ^testing.Test) {
+	// Impossible calendar dates terminate with .Unreachable and never loop forever.
+	CronTestAssertNextErr(t, "0 0 30 2 *", 0, .Unreachable)
+	CronTestAssertNextErr(t, "0 0 31 2 *", 1735689600, .Unreachable)
+	CronTestAssertNextErr(t, "0 0 31 4 *", 1735689600, .Unreachable)
+
+	// Out-of-range values in every field.
+	CronTestAssertParseErr(t, "60 * * * *", .OutOfRange)
+	CronTestAssertParseErr(t, "* 24 * * *", .OutOfRange)
+	CronTestAssertParseErr(t, "* * 0 * *", .OutOfRange)
+	CronTestAssertParseErr(t, "* * 32 * *", .OutOfRange)
+	CronTestAssertParseErr(t, "* * * 13 *", .OutOfRange)
+	CronTestAssertParseErr(t, "* * * 0 *", .OutOfRange)
+	CronTestAssertParseErr(t, "* * * * 8", .OutOfRange)
+	CronTestAssertParseErr(t, "60 * * * * *", .OutOfRange)
+
+	// Stepparse rejects zero / malformed steps.
+	CronTestAssertParseErr(t, "*/0 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "1-5/0 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "*/x * * * *", .Syntax)
+	CronTestAssertParseErr(t, "5/ * * * *", .Syntax)
+
+	// Macro and field-count checks.
+	CronTestAssertParseErr(t, "@sometimes", .Syntax)
+	CronTestAssertParseErr(t, "@hourly extra", .Syntax)
+	CronTestAssertParseErr(t, "* * * *", .Syntax)
+	CronTestAssertParseErr(t, "* * * * * * *", .Syntax)
+	CronTestAssertParseErr(t, "   ", .Syntax)
+
+	// Malformed lists/ranges/names.
+	CronTestAssertParseErr(t, "1,,2 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "1, * * * *", .Syntax)
+	CronTestAssertParseErr(t, "5-1 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "FOO * * * *", .Syntax)
+	CronTestAssertParseErr(t, "JAN * * * *", .Syntax)
+
+	// Overlong expressions are rejected before allocation-heavy work.
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 600 {
+		sb.Append("*")
+		i += 1
+	}
+	CronTestAssertParseErr(t, sb.Build(), .Syntax)
+
+	// NextN count validation.
+	let every = CronTestParseOk(t, "* * * * *")
+	CronTestAssertNextNErr(t, every, -1, .OutOfRange)
+	CronTestAssertNextNErr(t, every, 1000001, .OutOfRange)
+}
+
+fun CronTestAssertNextNErr(t: ^testing.Test, s: CronSchedule, count: I64, kind: CronErrorKind) {
+	match s.NextN(0, count) {
+		.Ok(_) => t.Fail("expected NextN error " + kind.ToString())
+		.Err(e) => t.Equal(e.kind, kind)
+	}
+}
+
+@Test
+fun TestCronCalendarRoundTrip(t: ^testing.Test) {
+	// Deterministic day-level round trip over a 40-year span including leap boundaries.
+	var day: I64 = -10000
+	for day < 4000 {
+		let d = CivilFromDays(day)
+		let back = DaysFromCivil(d.year, d.month, d.day)
+		t.Equal(back, day, "civil date round trip")
+		day += 1
+	}
+	t.Equal(DaysFromCivil(2024, 2, 29), 19782, "2024-02-29 day index")
+	t.Equal(WeekdayFromDays(0), 4, "1970-01-01 Thursday")
+	t.Assert(IsLeapYear(2024) && IsLeapYear(2000), "leap years")
+	t.Assert(!IsLeapYear(1900) && !IsLeapYear(2025), "non-leap years")
+	t.Equal(DaysInMonth(2024, 2), 29, "Feb 2024 days")
+	t.Equal(DaysInMonth(2025, 2), 28, "Feb 2025 days")
+}
