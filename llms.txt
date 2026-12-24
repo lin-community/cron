@@ -1,0 +1,72 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Pure civil-calendar helpers for Unix-second <-> proleptic Gregorian conversion.
+- `pub struct CivilDate { pub year: I64 pub month: I64 pub day: I64 }` — A proleptic Gregorian calendar date.
+- `pub struct CronSchedule { pub sec: U64 pub min: U64 pub hour: U32 pub dom: U32 pub mon: U16 pub dow: U8 pub offsetSec: I64 pub hasSeconds: Bool pub domRestricted: Bool pub dowRestricted: Bool }` — Immutable parsed cron schedule: six `U64` bitsets plus fixed-offset timezone metadata.
+- `pub fun CronSchedule.OffsetSec(self) -> I64` — Returns the fixed UTC offset in seconds used for local-time evaluation.
+- `pub fun CronSchedule.HasSeconds(self) -> Bool` — Returns `true` when this schedule was parsed from a 6-field expression.
+- `pub fun CronSchedule.MatchesAt(self, unixSec: I64) -> Bool` — Returns `true` when `unixSec` (UTC seconds) matches this schedule in its fixed offset.
+- `pub fun CronSchedule.NextAfter(self, unixSec: I64) -> Result[I64,CronError]` — Returns the earliest matching UTC instant strictly greater than `unixSec`.
+- `pub fun CronSchedule.NextN(self, unixSec: I64, count: I64) -> Result[List[I64],CronError]` — Returns the next `count` strictly increasing matching UTC instants after `unixSec`.
+- `pub struct Cron {}` — Immutable parsed cron schedule: six `U64` bitsets plus fixed-offset timezone metadata.
+- `pub fun Cron.Parse(expr: String) -> Result[CronSchedule,CronError]` — Parses an expression with UTC (`offsetSec = 0`).
+- `pub fun Cron.ParseWithOffset(expr: String, offsetSec: I64) -> Result[CronSchedule,CronError]` — Parses an expression with a fixed UTC offset in seconds (for example `28800` for UTC+8).
+- `pub fun Cron.ParseWith(expr: String, offsetSec: I64) -> Result[CronSchedule,CronError]` — Alias for [`ParseWithOffset`].
+- `pub fun Cron.NextAfter(expr: String, unixSec: I64) -> Result[I64,CronError]` — Parses `expr` (UTC) and returns the first matching UTC instant strictly after `unixSec`.
+- `pub fun Cron.NextN(expr: String, unixSec: I64, count: I64) -> Result[List[I64],CronError]` — Parses `expr` (UTC) and returns the next `count` matching UTC instants after `unixSec`.
+- `pub fun Cron.MatchesAt(expr: String, unixSec: I64) -> Bool` — Parses `expr` (UTC) and reports whether `unixSec` matches; parse errors yield `false`.
+- `pub enum CronErrorKind { Syntax OutOfRange Unreachable DuplicateJob UnknownJob Closed }` — Classification of `cron` parse, schedule, and scheduler failures.
+- `pub fun CronErrorKind.Eq(self, other: CronErrorKind) -> Bool` — Compares two error kinds by canonical name.
+- `pub fun CronErrorKind.ToString(self) -> String` — Returns the canonical lowercase name of this error kind.
+- `pub struct CronError { pub kind: CronErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+- `pub fun CronError.New(kind: CronErrorKind, message: String) -> CronError` — Creates a new error with `kind` and `message`.
+- `pub fun CronError.Syntax(message: String) -> CronError` — Creates a `.Syntax` error.
+- `pub fun CronError.OutOfRange(message: String) -> CronError` — Creates an `.OutOfRange` error.
+- `pub fun CronError.Unreachable(message: String) -> CronError` — Creates an `.Unreachable` error.
+- `pub fun CronError.DuplicateJob(message: String) -> CronError` — Creates a `.DuplicateJob` error.
+- `pub fun CronError.UnknownJob(message: String) -> CronError` — Creates an `.UnknownJob` error.
+- `pub fun CronError.Closed(message: String) -> CronError` — Creates a `.Closed` error.
+- `pub fun CronError.ToString(self) -> String` — Formats this error as `"cron: <kind>: <message>"` (or `"cron: <kind>"` when empty).
+- `pub fun ParseWithOffset(expr: String, offsetSec: I64) -> Result[CronSchedule,CronError]` — Parses a 5-field or 6-field cron expression with a fixed UTC offset in seconds.
+- `pub fun ParseWith(expr: String, offsetSec: I64) -> Result[CronSchedule,CronError]` — Alias for [`ParseWithOffset`].
+- `pub fun Parse(expr: String) -> Result[CronSchedule,CronError]` — Parses a cron expression using UTC (`offsetSec = 0`).
+- `pub type JobFn = Func()->Unit` — Job callback type stored in the explicit whitelist registry.
+- `pub enum OverlapPolicy { Skip Allow }` — Policy applied when a task's previous run is still in flight.
+- `pub fun OverlapPolicy.ToString(self) -> String` — Returns the canonical policy name.
+- `pub struct SchedulerOptions { pub offsetSec: I64 pub overlap: OverlapPolicy pub pollMs: I64 }` — Configuration for a [`Scheduler`].
+- `pub struct TaskStats { pub runs: I64 pub skips: I64 pub inFlight: I64 pub paused: Bool }` — Snapshot of a registered task's execution counters.
+- `pub struct Scheduler { /* private fields */ }` — Configuration for a [`Scheduler`].
+- `pub fun Scheduler.New() -> Scheduler` — Creates an empty scheduler using the OS wall clock and default options.
+- `pub fun Scheduler.NewWithHandlers(handlers: Map[String,JobFn], opts: SchedulerOptions) -> Scheduler` — Creates a scheduler with a pre-populated handler whitelist and options.
+- `pub fun Scheduler.NewWithClock(handlers: Map[String,JobFn], opts: SchedulerOptions, clock: Func()->I64) -> Scheduler` — Creates a scheduler with an injected clock returning Unix seconds (for deterministic tests).
+- `pub fun Scheduler.RegisterHandler(self, name: String, fn: JobFn) -> Result[Unit,CronError]` — Registers a handler in the explicit whitelist map.
+- `pub fun Scheduler.Schedule(self, taskId: String, expr: String, handler: String) -> Result[Unit,CronError]` — Registers `(taskId, expr, handler)` with the scheduler's default overlap policy.
+- `pub fun Scheduler.AddJob(self, taskId: String, expr: String, handler: String, policy: OverlapPolicy) -> Result[Unit,CronError]` — Registers `(id, expr, handlerName, policy)` with an explicit per-job overlap policy.
+- `pub fun Scheduler.Start(self) -> Result[Unit,CronError]` — Starts the background scheduler coroutine. Idempotent while already running.
+- `pub fun Scheduler.RunNow(self, taskId: String) -> Result[Unit,CronError]` — Immediately triggers the task's handler asynchronously, honoring the overlap policy.
+- `pub fun Scheduler.Pause(self, taskId: String) -> Result[Unit,CronError]` — Pauses one task by ID. Idempotent.
+- `pub fun Scheduler.Resume(self, taskId: String) -> Result[Unit,CronError]` — Resumes one paused task by ID and recomputes its next run from now.
+- `pub fun Scheduler.PauseTask(self, taskId: String) -> Result[Unit,CronError]` — Alias for [`Pause`].
+- `pub fun Scheduler.ResumeTask(self, taskId: String) -> Result[Unit,CronError]` — Alias for [`Resume`].
+- `pub fun Scheduler.PauseAll(self)` — Globally pauses scheduling. Idempotent.
+- `pub fun Scheduler.ResumeAll(self)` — Globally resumes scheduling and recomputes every active task's next run from now.
+- `pub fun Scheduler.Stop(self)` — Requests shutdown and waits for the scheduler loop to exit. Safe to call repeatedly.
+- `pub fun Scheduler.Stats(self, taskId: String) -> Option[TaskStats]` — Returns a snapshot of task counters, or `.None` for an unknown task ID.
+- `pub fun Scheduler.IsStopped(self) -> Bool` — Returns `true` once `Stop` has been requested.
+- `pub fun Scheduler.IsStarted(self) -> Bool` — Returns `true` once `Start` has launched the loop and it has not exited yet.
+- `pub fun NewScheduler(handlers: Map[String,JobFn], opts: SchedulerOptions) -> Scheduler` — Creates a scheduler with the OS wall clock (one-line convenience).
+
