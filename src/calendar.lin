@@ -34,8 +34,12 @@ fun FloorMod(a: I64, b: I64) -> I64 {
 /// Returns `true` when `year` is a Gregorian leap year.
 @NoGC
 fun IsLeapYear(year: I64) -> Bool {
-	if FloorMod(year, 400) == 0 { return true }
-	if FloorMod(year, 100) == 0 { return false }
+	if FloorMod(year, 400) == 0 {
+		return true
+	}
+	if FloorMod(year, 100) == 0 {
+		return false
+	}
 	FloorMod(year, 4) == 0
 }
 
@@ -43,10 +47,14 @@ fun IsLeapYear(year: I64) -> Bool {
 @NoGC
 fun DaysInMonth(year: I64, month: I64) -> I64 {
 	if month == 2 {
-		if IsLeapYear(year) { return 29 }
+		if IsLeapYear(year) {
+			return 29
+		}
 		return 28
 	}
-	if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+	if month == 4 || month == 6 || month == 9 || month == 11 {
+		return 30
+	}
 	31
 }
 

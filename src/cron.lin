@@ -24,7 +24,7 @@ pub struct CronSchedule {
 /// Tests whether bit `idx` is set in `mask`.
 @NoGC
 fun HasBit(mask: U64, idx: I64) -> Bool {
-	mask >> idx as U64 & 1 as U64 != 0 as U64
+	((mask >> (idx as U64)) & (1 as U64)) != 0 as U64
 }
 
 def CronSchedule {
@@ -47,12 +47,20 @@ def CronSchedule {
 	/// field applies. When neither is restricted, every day matches.
 	@NoGC
 	fun DateMatches(self, month: I64, day: I64, dow: I64) -> Bool {
-		if !HasBit(self.mon as U64, month) { return false }
+		if !HasBit(self.mon as U64, month) {
+			return false
+		}
 		let domOk = HasBit(self.dom as U64, day)
 		let dowOk = HasBit(self.dow as U64, dow)
-		if self.domRestricted && self.dowRestricted { return domOk || dowOk }
-		if self.domRestricted { return domOk }
-		if self.dowRestricted { return dowOk }
+		if self.domRestricted && self.dowRestricted {
+			return domOk || dowOk
+		}
+		if self.domRestricted {
+			return domOk
+		}
+		if self.dowRestricted {
+			return dowOk
+		}
 		true
 	}
 
@@ -70,7 +78,9 @@ def CronSchedule {
 					if HasBit(self.min as U64, m) {
 						var s = if h == sh && m == sm { ss } else { 0 }
 						for s < 60 {
-							if HasBit(self.sec, s) { return h * 3600 + m * 60 + s }
+							if HasBit(self.sec, s) {
+								return h * 3600 + m * 60 + s
+							}
 							s += 1
 						}
 					}
@@ -111,7 +121,9 @@ def CronSchedule {
 			.Some(v) => v
 			.None => return .Err(CronError.Unreachable("timestamp overflows local time"))
 		}
-		if local == MAX_I64 { return .Err(CronError.Unreachable("timestamp overflow")) }
+		if local == MAX_I64 {
+			return .Err(CronError.Unreachable("timestamp overflow"))
+		}
 		let start = local + 1
 		var day = FloorDiv(start, 86400)
 		var sod = FloorMod(start, 86400)
@@ -150,12 +162,16 @@ def CronSchedule {
 
 	/// Returns the next `count` strictly increasing matching UTC instants after `unixSec`.
 	pub fun NextN(self, unixSec: I64, count: I64) -> List[I64] ! CronError {
-		if count < 0 { return .Err(CronError.OutOfRange("count must be non-negative")) }
+		if count < 0 {
+			return .Err(CronError.OutOfRange("count must be non-negative"))
+		}
 		if count > 1000000 {
 			return .Err(CronError.OutOfRange("count exceeds pre-allocation budget of 1000000"))
 		}
-		var out = List[I64].WithCapacity(count)
-		if count == 0 { return .Ok(out) }
+		let out = List[I64].WithCapacity(count)
+		if count == 0 {
+			return .Ok(out)
+		}
 		var cursor = unixSec
 		var i: I64 = 0
 		for i < count {

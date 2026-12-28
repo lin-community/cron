@@ -36,7 +36,10 @@ fun TestStressNextN10000StrictlyIncreasingAndMatching(t: ^testing.Test) {
 
 @Test
 fun TestStressParseAndNext1kAcrossSamples(t: ^testing.Test) {
-	let samples: List[String] = ["0 0 * * *", "*/15 * * * *", "0 9-17 * * MON-FRI", "30 5,12,18 1-15 * *", "0 0 1 JAN,JUN *", "0 0 29 2 *", "*/10 * * * * *", "0 0 13 * 5", "@daily", "@weekly"]
+	let samples: List[String] = [
+		"0 0 * * *", "*/15 * * * *", "0 9-17 * * MON-FRI", "30 5,12,18 1-15 * *", "0 0 1 JAN,JUN *",
+		"0 0 29 2 *", "*/10 * * * * *", "0 0 13 * 5", "@daily", "@weekly",
+	]
 	let t0 = time.Instant.Now()
 	var ok = true
 	var i: I64 = 0

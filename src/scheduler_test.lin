@@ -4,10 +4,10 @@ import std.testing
 import std.time
 
 fun SchedBump(m: Mutex[I64]) {
-	m.With((v) => {
+	m.With { v =>
 		*v += 1
 		.()
-	})
+	}
 }
 
 fun SchedGet(m: Mutex[I64]) -> I64 {
@@ -19,7 +19,9 @@ fun SchedWaitRuns(s: Scheduler, taskId: String, want: I64, timeoutMs: I64) -> Bo
 	for waited < timeoutMs {
 		match s.Stats(taskId) {
 			.Some(st) => {
-				if st.runs >= want { return true }
+				if st.runs >= want {
+					return true
+				}
 			}
 			.None => {}
 		}
@@ -34,7 +36,9 @@ fun SchedWaitSkips(s: Scheduler, taskId: String, want: I64, timeoutMs: I64) -> B
 	for waited < timeoutMs {
 		match s.Stats(taskId) {
 			.Some(st) => {
-				if st.skips >= want { return true }
+				if st.skips >= want {
+					return true
+				}
 			}
 			.None => {}
 		}
@@ -49,7 +53,9 @@ fun SchedWaitIdle(s: Scheduler, taskId: String, timeoutMs: I64) -> Bool {
 	for waited < timeoutMs {
 		match s.Stats(taskId) {
 			.Some(st) => {
-				if st.inFlight == 0 { return true }
+				if st.inFlight == 0 {
+					return true
+				}
 			}
 			.None => {}
 		}
@@ -62,7 +68,9 @@ fun SchedWaitIdle(s: Scheduler, taskId: String, timeoutMs: I64) -> Bool {
 fun SchedWaitCounter(m: Mutex[I64], want: I64, timeoutMs: I64) -> Bool {
 	var waited: I64 = 0
 	for waited < timeoutMs {
-		if m.Get() >= want { return true }
+		if m.Get() >= want {
+			return true
+		}
 		time.SleepMillis(2)
 		waited += 2
 	}
@@ -72,10 +80,10 @@ fun SchedWaitCounter(m: Mutex[I64], want: I64, timeoutMs: I64) -> Bool {
 @Test
 fun TestSchedulerRegistryValidationAndRunNow(t: ^testing.Test) {
 	let counter = Mutex[I64].New(0)
-	var handlers: Map[String, JobFn] = [:]
-	handlers.Set("tick", () => { SchedBump(counter) })
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("tick") { => SchedBump(counter) }
 	let fake = Mutex[I64].New(0)
-	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, => fake.Get())
 	t.AssertOk(sched.Schedule("job", "0 * * * *", "tick"))
 	// Duplicate task ID rejected.
 	match sched.Schedule("job", "0 * * * *", "tick") {
@@ -118,7 +126,7 @@ fun TestSchedulerRegistryValidationAndRunNow(t: ^testing.Test) {
 		.Ok(_) => t.Fail("Schedule after Stop must fail")
 		.Err(e) => t.Equal(e.kind, .Closed)
 	}
-	match sched.RegisterHandler("late", () => {}) {
+	match sched.RegisterHandler("late", => {}) {
 		.Ok(_) => t.Fail("RegisterHandler after Stop must fail")
 		.Err(e) => t.Equal(e.kind, .Closed)
 	}
@@ -127,10 +135,10 @@ fun TestSchedulerRegistryValidationAndRunNow(t: ^testing.Test) {
 @Test
 fun TestSchedulerFakeClockPauseResumeAndStopLatency(t: ^testing.Test) {
 	let counter = Mutex[I64].New(0)
-	var handlers: Map[String, JobFn] = [:]
-	handlers.Set("tick", () => { SchedBump(counter) })
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("tick") { => SchedBump(counter) }
 	let fake = Mutex[I64].New(0)
-	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, => fake.Get())
 	t.AssertOk(sched.Schedule("job", "* * * * * *", "tick"))
 	t.AssertOk(sched.Start())
 	t.AssertOk(sched.Start()) // idempotent start
@@ -183,10 +191,10 @@ fun TestSchedulerFakeClockPauseResumeAndStopLatency(t: ^testing.Test) {
 @Test
 fun TestSchedulerWallClockJumpAndRollback(t: ^testing.Test) {
 	let counter = Mutex[I64].New(0)
-	var handlers: Map[String, JobFn] = [:]
+	let handlers: Map[String, JobFn] = [:]
 	let fake = Mutex[I64].New(0)
-	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
-	t.AssertOk(sched.RegisterHandler("tick", () => { SchedBump(counter) }))
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, => fake.Get())
+	t.AssertOk(sched.RegisterHandler("tick") { => SchedBump(counter) })
 	t.AssertOk(sched.AddJob("job", "* * * * * *", "tick", .Skip))
 	t.AssertOk(sched.Start())
 
@@ -231,11 +239,11 @@ fun TestSchedulerWallClockJumpAndRollback(t: ^testing.Test) {
 @Test
 fun TestSchedulerNewAndRegisterHandler(t: ^testing.Test) {
 	let sched = Scheduler.New()
-	match sched.RegisterHandler("", () => {}) {
+	match sched.RegisterHandler("", => {}) {
 		.Ok(_) => t.Fail("empty handler name must fail")
 		.Err(e) => t.Equal(e.kind, .Syntax)
 	}
-	t.AssertOk(sched.RegisterHandler("noop", () => {}))
+	t.AssertOk(sched.RegisterHandler("noop") { => })
 	t.AssertOk(sched.AddJob("j", "0 0 * * *", "noop", .Allow))
 	t.AssertOk(sched.RunNow("j"))
 	t.Assert(SchedWaitRuns(sched, "j", 1, 500), "AddJob job runs via RunNow")
@@ -248,16 +256,16 @@ fun TestSchedulerFourJobsSlowSkipOverlapGuard(t: ^testing.Test) {
 	let c2 = Mutex[I64].New(0)
 	let c3 = Mutex[I64].New(0)
 	let cSlow = Mutex[I64].New(0)
-	var handlers: Map[String, JobFn] = [:]
-	handlers.Set("h1", () => { SchedBump(c1) })
-	handlers.Set("h2", () => { SchedBump(c2) })
-	handlers.Set("h3", () => { SchedBump(c3) })
-	handlers.Set("slow", () => {
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("h1") { => SchedBump(c1) }
+	handlers.Set("h2") { => SchedBump(c2) }
+	handlers.Set("h3") { => SchedBump(c3) }
+	handlers.Set("slow") { =>
 		time.SleepMillis(80)
 		SchedBump(cSlow)
-	})
+	}
 	let fake = Mutex[I64].New(0)
-	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, () => fake.Get())
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, => fake.Get())
 	t.AssertOk(sched.Schedule("j1", "* * * * * *", "h1"))
 	t.AssertOk(sched.Schedule("j2", "* * * * * *", "h2"))
 	t.AssertOk(sched.Schedule("j3", "* * * * * *", "h3"))
@@ -297,13 +305,13 @@ fun TestSchedulerFourJobsSlowSkipOverlapGuard(t: ^testing.Test) {
 @Test
 fun TestSchedulerAllowOverlap(t: ^testing.Test) {
 	let cSlow = Mutex[I64].New(0)
-	var handlers: Map[String, JobFn] = [:]
-	handlers.Set("slow", () => {
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("slow") { =>
 		time.SleepMillis(60)
 		SchedBump(cSlow)
-	})
+	}
 	let fake = Mutex[I64].New(0)
-	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 5 }, () => fake.Get())
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 5 }, => fake.Get())
 	t.AssertOk(sched.Schedule("slow", "* * * * * *", "slow"))
 	t.AssertOk(sched.Start())
 	fake.Set(1)
@@ -349,14 +357,14 @@ fun SchedRaceWorker(sched: Scheduler, iters: I64, errs: Mutex[I64]) -> Bool {
 @Test
 fun TestSchedulerConcurrentRunNowStatsStopRace(t: ^testing.Test) {
 	let counter = Mutex[I64].New(0)
-	var handlers: Map[String, JobFn] = [:]
-	handlers.Set("h", () => { SchedBump(counter) })
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("h") { => SchedBump(counter) }
 	let fake = Mutex[I64].New(100)
-	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 5 }, () => fake.Get())
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 5 }, => fake.Get())
 	t.AssertOk(sched.Schedule("job", "0 0 * * *", "h"))
 	t.AssertOk(sched.Start())
 	let errs = Mutex[I64].New(0)
-	var tasks: List[Task[Bool]] = []
+	let tasks: List[Task[Bool]] = []
 	var w: I64 = 0
 	for w < 4 {
 		tasks.Push(spawn SchedRaceWorker(sched, 50, errs))
@@ -374,7 +382,7 @@ fun TestSchedulerConcurrentRunNowStatsStopRace(t: ^testing.Test) {
 	t.Assert(SchedWaitCounter(counter, 200, 2000), "all 200 handler invocations completed")
 	t.Assert(SchedWaitIdle(sched, "job", 1000), "no in-flight jobs remain")
 	// Concurrent idempotent Stop from 4 coroutines.
-	var stopTasks: List[Task[Bool]] = []
+	let stopTasks: List[Task[Bool]] = []
 	var k: I64 = 0
 	for k < 4 {
 		stopTasks.Push(spawn {
