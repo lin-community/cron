@@ -38,6 +38,16 @@ def FieldKind {
 		}
 	}
 
+	/// Upper bound for wildcard (`*`) and open-ended `single/step` expansion.
+	/// Day-of-week has 7 distinct days (`0..6`); `7` is only accepted as an explicit alias for Sunday.
+	@NoGC
+	fun StepMax(self) -> I64 {
+		match self {
+			.DayOfWeek => 6
+			_ => self.Max()
+		}
+	}
+
 	@NoGC
 	fun Label(self) -> String {
 		match self {
@@ -254,7 +264,7 @@ fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! 
 	// Star base.
 	if baseEnd - start == 1 && bytes[start] == b'*' {
 		let lo = kind.Min()
-		let hi = kind.Max()
+		let hi = kind.StepMax()
 		var mask: U64 = 0
 		var v = lo
 		for v <= hi {
@@ -281,8 +291,9 @@ fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! 
 		}
 		let lo = try ParseAtom(bytes, start, dash, kind)
 		var hi = try ParseAtom(bytes, dash + 1, baseEnd, kind)
-		// Allow MON-SUN as 1..7 (Sunday ending a weekday range).
-		if kind.IsDow() && hi == 0 && lo > 0 {
+		// Allow named MON-SUN / FRI-SUN as lo..7 (Sunday ending a weekday range),
+		// while still rejecting reversed numeric ranges such as 5-0.
+		if kind.IsDow() && hi == 0 && lo > 0 && MatchDowName(bytes, dash + 1, baseEnd) == 0 {
 			hi = 7
 		}
 		if lo > hi {
@@ -301,9 +312,12 @@ fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! 
 	if slash < 0 {
 		return .Ok(BitFor(single, kind))
 	}
-	let hi = kind.Max()
-	var mask: U64 = 0
+	let hi = kind.StepMax()
 	var v = single
+	if kind.IsDow() && v == 7 {
+		v = 0
+	}
+	var mask: U64 = 0
 	for v <= hi {
 		mask = mask | BitFor(v, kind)
 		v += step

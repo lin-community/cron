@@ -3,6 +3,8 @@
 //! No string reflection, dynamic evaluation, or user-supplied code loading is performed:
 //! scheduled tasks only reference handler names that already exist in the caller-provided map.
 
+@file:When(BuildTarget.HAS_THREADS)
+
 import std.time
 
 /// Job callback type stored in the explicit whitelist registry.
@@ -46,7 +48,7 @@ struct SchedTask {
 	schedule: CronSchedule
 	handler: String
 	paused: Bool
-	nextDue: I64
+	nextDue: ?I64
 	inFlight: I64
 	runs: I64
 	skips: I64
@@ -89,10 +91,10 @@ pub struct Scheduler {
 	inner: ^SchedulerInner
 }
 
-fun NextDueOrDisabled(schedule: CronSchedule, nowSec: I64) -> I64 {
+fun NextDueOrNone(schedule: CronSchedule, nowSec: I64) -> ?I64 {
 	match schedule.NextAfter(nowSec) {
-		.Ok(v) => v
-		.Err(_) => -1
+		.Ok(v) => .Some(v)
+		.Err(_) => .None
 	}
 }
 
@@ -129,13 +131,20 @@ fun CollectDue(inner: ^SchedulerInner, nowSec: I64) -> List[Dispatch] {
 		let n = (*st).tasks.Len()
 		for i < n {
 			var t = (*st).tasks[i]
-			if !t.paused && t.nextDue >= 0 && nowSec >= t.nextDue {
+			let dueSec = match t.nextDue {
+				.Some(v) => v
+				.None => {
+					i += 1
+					continue
+				}
+			}
+			if !t.paused && nowSec >= dueSec {
 				// Guard against wall-clock rollback: never re-fire or move backwards.
 				if t.hasFired && nowSec <= t.lastFiredSec {
-					t.nextDue = NextDueOrDisabled(t.schedule, t.lastFiredSec)
+					t.nextDue = NextDueOrNone(t.schedule, t.lastFiredSec)
 				} else {
 					// Coalesce missed ticks (sleep/forward jump) into one dispatch anchored at now.
-					t.nextDue = NextDueOrDisabled(t.schedule, nowSec)
+					t.nextDue = NextDueOrNone(t.schedule, nowSec)
 					t.lastFiredSec = nowSec
 					t.hasFired = true
 					match (*st).handlers.Get(t.handler) {
@@ -199,10 +208,17 @@ fun RunSchedulerLoop(inner: ^SchedulerInner) {
 }
 
 fun CreateScheduler(handlers: Map[String, JobFn], opts: SchedulerOptions, clock: () -> I64) -> Scheduler {
+	let clonedHandlers = Map[String, JobFn].New()
+	for name in handlers.Keys() {
+		match handlers.Get(name) {
+			.Some(fn) => clonedHandlers.Set(name, fn)
+			.None => {}
+		}
+	}
 	let state = SchedState{
 		tasks: List[SchedTask].New()
 		index: Map[String, I64].New()
-		handlers: handlers
+		handlers: clonedHandlers
 		started: false
 		stopped: false
 		loopDone: false
@@ -255,7 +271,7 @@ fun AddTask(
 			schedule: schedule
 			handler: handler
 			paused: false
-			nextDue: nextDue
+			nextDue: .Some(nextDue)
 			inFlight: 0
 			runs: 0
 			skips: 0
@@ -344,7 +360,7 @@ def Scheduler {
 				} else {
 					nowSec
 				}
-				t.nextDue = NextDueOrDisabled(t.schedule, anchor)
+				t.nextDue = NextDueOrNone(t.schedule, anchor)
 				(*st).tasks.Set(i, t)
 				i += 1
 			}
@@ -442,7 +458,7 @@ def Scheduler {
 					} else {
 						nowSec
 					}
-					t.nextDue = NextDueOrDisabled(t.schedule, anchor)
+					t.nextDue = NextDueOrNone(t.schedule, anchor)
 					(*st).tasks.Set(idx, t)
 					0
 				}
@@ -488,7 +504,7 @@ def Scheduler {
 					} else {
 						nowSec
 					}
-					t.nextDue = NextDueOrDisabled(t.schedule, anchor)
+					t.nextDue = NextDueOrNone(t.schedule, anchor)
 					(*st).tasks.Set(i, t)
 				}
 				i += 1
@@ -516,9 +532,9 @@ def Scheduler {
 		if action == 1 {
 			var ch = inner.stopCh
 			ch.Close()
-			_ = inner.doneCh.RecvTimeoutMs(300)
+			_ = inner.doneCh.RecvTimeoutMs(1000)
 		} else if action == 2 {
-			_ = inner.doneCh.RecvTimeoutMs(300)
+			_ = inner.doneCh.RecvTimeoutMs(1000)
 		}
 	}
 

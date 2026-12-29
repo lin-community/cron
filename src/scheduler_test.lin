@@ -1,4 +1,4 @@
-@file:When(BuildTarget.IS_TEST)
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
 
 import std.testing
 import std.time
@@ -353,7 +353,6 @@ fun SchedRaceWorker(sched: Scheduler, iters: I64, errs: Mutex[I64]) -> Bool {
 	ok
 }
 
-@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestSchedulerConcurrentRunNowStatsStopRace(t: ^testing.Test) {
 	let counter = Mutex[I64].New(0)
@@ -400,4 +399,107 @@ fun TestSchedulerConcurrentRunNowStatsStopRace(t: ^testing.Test) {
 	}
 	t.Assert(allStopped, "concurrent idempotent Stop succeeded")
 	t.Equal(errs.Get(), 0, "no errors after concurrent stop")
+}
+
+@Test
+fun TestSchedulerPreEpochClockAndClonedHandlers(t: ^testing.Test) {
+	let counter = Mutex[I64].New(0)
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("tick") { => SchedBump(counter) }
+	// Start fake clock at -2 so first nextDue lands on -1 (verifies no -1 sentinel collision).
+	let fake = Mutex[I64].New(-2)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Skip; pollMs: 5 }, => fake.Get())
+	// Mutating caller's map after construction must not affect scheduler whitelist.
+	handlers.Set("injected") { => SchedBump(counter) }
+	_ = handlers.Delete("tick")
+	match sched.Schedule("bad", "* * * * * *", "injected") {
+		.Ok(_) => t.Fail("post-construction mutation of caller map must not expose new handler")
+		.Err(e) => t.Equal(e.kind, .UnknownJob)
+	}
+	t.AssertOk(sched.Schedule("pre", "* * * * * *", "tick"))
+	t.AssertOk(sched.Start())
+	fake.Set(-1)
+	t.Assert(SchedWaitRuns(sched, "pre", 1, 500), "pre-epoch timestamp -1 fires normally")
+	t.Assert(SchedWaitIdle(sched, "pre", 500), "pre-epoch job completes")
+	fake.Set(0)
+	t.Assert(SchedWaitRuns(sched, "pre", 2, 500), "epoch timestamp 0 fires normally")
+	t.Assert(SchedWaitIdle(sched, "pre", 500), "epoch job completes")
+	t.Equal(SchedGet(counter), 2, "pre-epoch handler ran twice")
+	sched.Stop()
+}
+
+@Test
+fun TestSchedulerEightCoroutineLifecycleRace(t: ^testing.Test) {
+	let counter = Mutex[I64].New(0)
+	let handlers: Map[String, JobFn] = [:]
+	handlers.Set("h") { => SchedBump(counter) }
+	let fake = Mutex[I64].New(1000)
+	let sched = Scheduler.NewWithClock(handlers, SchedulerOptions{ overlap: .Allow; pollMs: 3 }, => fake.Get())
+	t.AssertOk(sched.Schedule("j0", "* * * * * *", "h"))
+	t.AssertOk(sched.Schedule("j1", "* * * * * *", "h"))
+	t.AssertOk(sched.Start())
+	let errs = Mutex[I64].New(0)
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let worker = w
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 40 {
+				let target = if (worker + i) % 2 == 0 { "j0" } else { "j1" }
+				if i % 4 == 0 {
+					match sched.RunNow(target) {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+							SchedBump(errs)
+						}
+					}
+				} else if i % 4 == 1 {
+					match sched.Pause(target) {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+							SchedBump(errs)
+						}
+					}
+					match sched.Resume(target) {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+							SchedBump(errs)
+						}
+					}
+				} else if i % 4 == 2 {
+					sched.PauseAll()
+					sched.ResumeAll()
+				} else {
+					fake.Set(1000 + i)
+					match sched.Stats(target) {
+						.Some(_) => {}
+						.None => {
+							ok = false
+							SchedBump(errs)
+						}
+					}
+				}
+				i += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "all 8 concurrent lifecycle workers succeeded")
+	t.Equal(errs.Get(), 0, "zero scheduler errors under 8-coroutine race")
+	t.Assert(SchedWaitIdle(sched, "j0", 1000), "j0 drained")
+	t.Assert(SchedWaitIdle(sched, "j1", 1000), "j1 drained")
+	sched.Stop()
+	t.Assert(sched.IsStopped(), "scheduler stopped cleanly")
 }

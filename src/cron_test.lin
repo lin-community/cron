@@ -285,4 +285,194 @@ fun TestCronCalendarRoundTrip(t: ^testing.Test) {
 	t.Assert(!IsLeapYear(1900) && !IsLeapYear(2025), "non-leap years")
 	t.Equal(DaysInMonth(2024, 2), 29, "Feb 2024 days")
 	t.Equal(DaysInMonth(2025, 2), 28, "Feb 2025 days")
+	t.Equal(DaysInMonth(2100, 2), 28, "Feb 2100 century non-leap days")
+	t.Equal(DaysInMonth(2000, 2), 29, "Feb 2000 century leap days")
+}
+
+fun CronTestUtc(year: I64, month: I64, day: I64, hour: I64, min: I64, sec: I64) -> I64 {
+	DaysFromCivil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec
+}
+
+@Test
+fun TestCronLeapYearCenturyAndFebBoundary(t: ^testing.Test) {
+	let leap = CronTestParseOk(t, "0 0 29 2 *")
+
+	// Century leap year 2000: 1999-12-31 -> 2000-02-29 -> 2004-02-29.
+	let t1999 = CronTestUtc(1999, 12, 31, 23, 59, 0)
+	let t2000 = CronTestUtc(2000, 2, 29, 0, 0, 0)
+	let t2004 = CronTestUtc(2004, 2, 29, 0, 0, 0)
+	t.Equal(CronTestNext(t, leap, t1999), t2000, "century leap year 2000-02-29")
+	t.Equal(CronTestNext(t, leap, t2000), t2004, "2000-02-29 -> 2004-02-29")
+	t.Assert(leap.MatchesAt(t2000), "2000-02-29 matches")
+
+	// Century non-leap gap: 2096-02-29 -> 2104-02-29 (skips 2100 which is not a leap year).
+	let t2096 = CronTestUtc(2096, 2, 29, 0, 0, 0)
+	let t2104 = CronTestUtc(2104, 2, 29, 0, 0, 0)
+	t.Equal(CronTestNext(t, leap, t2096), t2104, "century non-leap skips 2100: 2096 -> 2104")
+	t.Equal((t2104 - t2096) / 86400, 2921, "exact 8-year century gap is 2921 days")
+	t.Assert(leap.MatchesAt(t2104), "2104-02-29 matches")
+
+	// Feb 28 -> Mar 1 in non-leap years (2025, 2100) vs Feb 28 -> Feb 29 -> Mar 1 in leap years (2024, 2000).
+	let daily = CronTestParseOk(t, "0 0 * * *")
+	t.Equal(
+		CronTestNext(t, daily, CronTestUtc(2025, 2, 28, 0, 0, 0)),
+		CronTestUtc(2025, 3, 1, 0, 0, 0),
+		"2025 non-leap Feb 28 -> Mar 1",
+	)
+	t.Equal(
+		CronTestNext(t, daily, CronTestUtc(2100, 2, 28, 0, 0, 0)),
+		CronTestUtc(2100, 3, 1, 0, 0, 0),
+		"2100 century non-leap Feb 28 -> Mar 1",
+	)
+	let leapSeq = t.AssertOk(daily.NextN(CronTestUtc(2024, 2, 27, 0, 0, 0), 3))
+	t.Equal(leapSeq[0], CronTestUtc(2024, 2, 28, 0, 0, 0), "2024 Feb 28")
+	t.Equal(leapSeq[1], CronTestUtc(2024, 2, 29, 0, 0, 0), "2024 Feb 29")
+	t.Equal(leapSeq[2], CronTestUtc(2024, 3, 1, 0, 0, 0), "2024 Mar 1")
+}
+
+@Test
+fun TestCron31stAnd30thMonthSkippingFullYear(t: ^testing.Test) {
+	// 0 0 31 * * across full year 2025 skips Feb, Apr, Jun, Sep, Nov cleanly.
+	let dom31 = CronTestParseOk(t, "0 0 31 * *")
+	let start = CronTestUtc(2024, 12, 31, 23, 59, 59)
+	let occ = t.AssertOk(dom31.NextN(start, 8))
+	t.Equal(occ.Len(), 8, "8 occurrences of day 31")
+	let expectedMonths: List[I64] = [1, 3, 5, 7, 8, 10, 12, 1]
+	let expectedYears: List[I64] = [2025, 2025, 2025, 2025, 2025, 2025, 2025, 2026]
+	var i: I64 = 0
+	for i < 8 {
+		let want = CronTestUtc(expectedYears[i], expectedMonths[i], 31, 0, 0, 0)
+		t.Equal(occ[i], want, "31st month-skipping index " + i.ToString())
+		t.Assert(dom31.MatchesAt(occ[i]), "31st matches occurrence " + i.ToString())
+		i += 1
+	}
+
+	// 0 0 30 * * skips February even in a leap year (2024).
+	let dom30 = CronTestParseOk(t, "0 0 30 * *")
+	let occ30 = t.AssertOk(dom30.NextN(CronTestUtc(2024, 1, 30, 0, 0, 0), 3))
+	t.Equal(occ30[0], CronTestUtc(2024, 3, 30, 0, 0, 0), "day 30 skips Feb 2024 -> Mar 30")
+	t.Equal(occ30[1], CronTestUtc(2024, 4, 30, 0, 0, 0), "Apr 30")
+	t.Equal(occ30[2], CronTestUtc(2024, 5, 30, 0, 0, 0), "May 30")
+}
+
+@Test
+fun TestCronDowStepsNamesRangesAndAllDomDowCombos(t: ^testing.Test) {
+	// Verify DOW step upper bound is 6 (0..6), so `1/2` is Mon/Wed/Fri ONLY (must NOT include Sun=7!).
+	// 2025-01-05 is Sunday (dow=0), Jan 6=Mon(1), Jan 7=Tue(2), Jan 8=Wed(3), Jan 9=Thu(4), Jan 10=Fri(5), Jan 11=Sat(6).
+	let oddDow = CronTestParseOk(t, "0 0 * * 1/2")
+	t.Assert(!oddDow.MatchesAt(CronTestUtc(2025, 1, 5, 0, 0, 0)), "1/2 must NOT match Sunday")
+	t.Assert(oddDow.MatchesAt(CronTestUtc(2025, 1, 6, 0, 0, 0)), "1/2 matches Monday")
+	t.Assert(!oddDow.MatchesAt(CronTestUtc(2025, 1, 7, 0, 0, 0)), "1/2 excludes Tuesday")
+	t.Assert(oddDow.MatchesAt(CronTestUtc(2025, 1, 8, 0, 0, 0)), "1/2 matches Wednesday")
+	t.Assert(!oddDow.MatchesAt(CronTestUtc(2025, 1, 9, 0, 0, 0)), "1/2 excludes Thursday")
+	t.Assert(oddDow.MatchesAt(CronTestUtc(2025, 1, 10, 0, 0, 0)), "1/2 matches Friday")
+	t.Assert(!oddDow.MatchesAt(CronTestUtc(2025, 1, 11, 0, 0, 0)), "1/2 excludes Saturday")
+
+	// 2/5 matches Tuesday only, not Sunday (2+5=7 must not wrap).
+	let tueOnly = CronTestParseOk(t, "0 0 * * 2/5")
+	t.Assert(!tueOnly.MatchesAt(CronTestUtc(2025, 1, 5, 0, 0, 0)), "2/5 must NOT match Sunday")
+	t.Assert(tueOnly.MatchesAt(CronTestUtc(2025, 1, 7, 0, 0, 0)), "2/5 matches Tuesday")
+
+	// 7/2 and SUN/2 both normalize Sunday to 0 -> Sun, Tue, Thu, Sat.
+	let sunStep7 = CronTestParseOk(t, "0 0 * * 7/2")
+	let sunStepName = CronTestParseOk(t, "0 0 * * SUN/2")
+	t.Equal(sunStep7.dow, sunStepName.dow, "7/2 equals SUN/2 bitmask")
+	t.Assert(sunStep7.MatchesAt(CronTestUtc(2025, 1, 5, 0, 0, 0)), "7/2 matches Sun")
+	t.Assert(sunStep7.MatchesAt(CronTestUtc(2025, 1, 7, 0, 0, 0)), "7/2 matches Tue")
+	t.Assert(sunStep7.MatchesAt(CronTestUtc(2025, 1, 9, 0, 0, 0)), "7/2 matches Thu")
+	t.Assert(sunStep7.MatchesAt(CronTestUtc(2025, 1, 11, 0, 0, 0)), "7/2 matches Sat")
+	t.Assert(!sunStep7.MatchesAt(CronTestUtc(2025, 1, 6, 0, 0, 0)), "7/2 excludes Mon")
+
+	// Named ranges MON-SUN and FRI-SUN work; numeric 0-7 and 1-7 cover all 7 days.
+	let friSun = CronTestParseOk(t, "0 0 * * FRI-SUN")
+	t.Assert(friSun.MatchesAt(CronTestUtc(2025, 1, 10, 0, 0, 0)), "FRI-SUN matches Fri")
+	t.Assert(friSun.MatchesAt(CronTestUtc(2025, 1, 11, 0, 0, 0)), "FRI-SUN matches Sat")
+	t.Assert(friSun.MatchesAt(CronTestUtc(2025, 1, 12, 0, 0, 0)), "FRI-SUN matches Sun")
+	t.Assert(!friSun.MatchesAt(CronTestUtc(2025, 1, 9, 0, 0, 0)), "FRI-SUN excludes Thu")
+	t.Assert(!friSun.MatchesAt(CronTestUtc(2025, 1, 13, 0, 0, 0)), "FRI-SUN excludes Mon")
+
+	let monSun = CronTestParseOk(t, "0 0 * * MON-SUN")
+	let num07 = CronTestParseOk(t, "0 0 * * 0-7")
+	let num17 = CronTestParseOk(t, "0 0 * * 1-7")
+	t.Equal(monSun.dow, 0x7Fu8, "MON-SUN covers all 7 weekdays")
+	t.Equal(num07.dow, 0x7Fu8, "0-7 covers all 7 weekdays")
+	t.Equal(num17.dow, 0x7Fu8, "1-7 covers all 7 weekdays")
+
+	// All 12 month names and all 7 weekday names (mixed case).
+	let allMonths = CronTestParseOk(t, "0 0 1 Jan,FEB,mar,Apr,MAY,jun,Jul,AUG,sep,Oct,NOV,dec *")
+	t.Equal(allMonths.mon, 0x1FFEu16, "all 12 named months parsed")
+	let allDays = CronTestParseOk(t, "0 0 * * Sun,MON,tue,Wed,THU,fri,Sat")
+	t.Equal(allDays.dow, 0x7Fu8, "all 7 named weekdays parsed")
+
+	// All 4 DOM/DOW combinations with NextN verification in Jan 2025 (start 2025-01-01 00:00Z, Wed).
+	let jan1 = CronTestUtc(2025, 1, 1, 0, 0, 0)
+	// 1. */* -> consecutive days Jan 2, 3, 4.
+	let c1 = t.AssertOk(CronTestParseOk(t, "0 0 * * *").NextN(jan1, 3))
+	t.Equal(c1[0], CronTestUtc(2025, 1, 2, 0, 0, 0), "*/* day 1")
+	t.Equal(c1[1], CronTestUtc(2025, 1, 3, 0, 0, 0), "*/* day 2")
+	t.Equal(c1[2], CronTestUtc(2025, 1, 4, 0, 0, 0), "*/* day 3")
+	// 2. restricted/* -> 15th of Jan, Feb, Mar.
+	let c2 = t.AssertOk(CronTestParseOk(t, "0 0 15 * *").NextN(jan1, 3))
+	t.Equal(c2[0], CronTestUtc(2025, 1, 15, 0, 0, 0), "dom/* Jan 15")
+	t.Equal(c2[1], CronTestUtc(2025, 2, 15, 0, 0, 0), "dom/* Feb 15")
+	t.Equal(c2[2], CronTestUtc(2025, 3, 15, 0, 0, 0), "dom/* Mar 15")
+	// 3. */restricted -> Fridays Jan 3, 10, 17.
+	let c3 = t.AssertOk(CronTestParseOk(t, "0 0 * * 5").NextN(jan1, 3))
+	t.Equal(c3[0], CronTestUtc(2025, 1, 3, 0, 0, 0), "*/dow Jan 3 Fri")
+	t.Equal(c3[1], CronTestUtc(2025, 1, 10, 0, 0, 0), "*/dow Jan 10 Fri")
+	t.Equal(c3[2], CronTestUtc(2025, 1, 17, 0, 0, 0), "*/dow Jan 17 Fri")
+	// 4. restricted/restricted (15th OR Friday) -> Jan 3 (Fri), Jan 10 (Fri), Jan 15 (15th), Jan 17 (Fri).
+	let c4 = t.AssertOk(CronTestParseOk(t, "0 0 15 * 5").NextN(jan1, 4))
+	t.Equal(c4[0], CronTestUtc(2025, 1, 3, 0, 0, 0), "dom/dow OR Jan 3 Fri")
+	t.Equal(c4[1], CronTestUtc(2025, 1, 10, 0, 0, 0), "dom/dow OR Jan 10 Fri")
+	t.Equal(c4[2], CronTestUtc(2025, 1, 15, 0, 0, 0), "dom/dow OR Jan 15 DOM")
+	t.Equal(c4[3], CronTestUtc(2025, 1, 17, 0, 0, 0), "dom/dow OR Jan 17 Fri")
+}
+
+@Test
+fun TestCronSixFieldBoundariesAndStrictRejections(t: ^testing.Test) {
+	// 6-field seconds crossing year boundary: 2024-12-31 23:59:55..59 -> 2025-01-01 00:00:55.
+	let secRoll = CronTestParseOk(t, "55,59 59,0 23,0 31,1 12,1 *")
+	let base = CronTestUtc(2024, 12, 31, 23, 59, 54)
+	let occ = t.AssertOk(secRoll.NextN(base, 4))
+	t.Equal(occ[0], CronTestUtc(2024, 12, 31, 23, 59, 55), "sec 55 before midnight")
+	t.Equal(occ[1], CronTestUtc(2024, 12, 31, 23, 59, 59), "sec 59 before midnight")
+	t.Equal(occ[2], CronTestUtc(2025, 1, 1, 0, 0, 55), "sec 55 after new year")
+	t.Equal(occ[3], CronTestUtc(2025, 1, 1, 0, 0, 59), "sec 59 after new year")
+
+	// Valid extreme boundaries.
+	_ = CronTestParseOk(t, "0 0 1 1 0")
+	_ = CronTestParseOk(t, "59 23 31 12 7")
+	_ = CronTestParseOk(t, "0 0 0 1 1 0")
+	_ = CronTestParseOk(t, "59 59 23 31 12 7")
+	_ = CronTestParseOk(t, "0-59 0-23 1-31 1-12 0-7")
+
+	// Additional fail-closed rejections: hour 25, reversed ranges in every field, numeric 5-0/7-1 in DOW, malformed tokens.
+	CronTestAssertParseErr(t, "* 25 * * *", .OutOfRange)
+	CronTestAssertParseErr(t, "5-2 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "5-2 * * * * *", .Syntax)
+	CronTestAssertParseErr(t, "* 10-5 * * *", .Syntax)
+	CronTestAssertParseErr(t, "* * 20-10 * *", .Syntax)
+	CronTestAssertParseErr(t, "* * * 8-3 *", .Syntax)
+	CronTestAssertParseErr(t, "* * * DEC-JAN *", .Syntax)
+	CronTestAssertParseErr(t, "* * * * 5-2", .Syntax)
+	CronTestAssertParseErr(t, "* * * * 5-0", .Syntax)
+	CronTestAssertParseErr(t, "* * * * 7-1", .Syntax)
+	CronTestAssertParseErr(t, "* * * * FRI-MON", .Syntax)
+	CronTestAssertParseErr(t, "", .Syntax)
+	CronTestAssertParseErr(t, "*", .Syntax)
+	CronTestAssertParseErr(t, "* *", .Syntax)
+	CronTestAssertParseErr(t, "* * *", .Syntax)
+	CronTestAssertParseErr(t, "* * * * * * * *", .Syntax)
+	CronTestAssertParseErr(t, ",1 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "-5 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "5- * * * *", .Syntax)
+	CronTestAssertParseErr(t, "1-2-3 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "*/2/3 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "/5 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "*/-1 * * * *", .Syntax)
+	CronTestAssertParseErr(t, "* * * JANN *", .Syntax)
+	CronTestAssertParseErr(t, "* * * * SUND", .Syntax)
+	CronTestAssertParseErr(t, "* * * MON *", .Syntax)
+	CronTestAssertParseErr(t, "* * * * JAN", .Syntax)
 }
