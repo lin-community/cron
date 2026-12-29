@@ -1,4 +1,7 @@
 //! Cron expression parser: 5/6 fields, `*`, lists, ranges, steps, names, and macros.
+//!
+//! Zero-allocation slice tokenizer and parser: parses valid 5-field, 6-field, and `@macro`
+//! expressions directly from UTF-8 bytes without allocating intermediate token strings.
 
 const MAX_EXPR_BYTES: I64 = 512
 const MAX_FIELDS: I64 = 6
@@ -14,6 +17,7 @@ enum FieldKind {
 }
 
 def FieldKind {
+	@Inline
 	@NoGC
 	fun Min(self) -> I64 {
 		match self {
@@ -26,6 +30,7 @@ def FieldKind {
 		}
 	}
 
+	@Inline
 	@NoGC
 	fun Max(self) -> I64 {
 		match self {
@@ -40,6 +45,7 @@ def FieldKind {
 
 	/// Upper bound for wildcard (`*`) and open-ended `single/step` expansion.
 	/// Day-of-week has 7 distinct days (`0..6`); `7` is only accepted as an explicit alias for Sunday.
+	@Inline
 	@NoGC
 	fun StepMax(self) -> I64 {
 		match self {
@@ -60,6 +66,7 @@ def FieldKind {
 		}
 	}
 
+	@Inline
 	@NoGC
 	fun IsMonth(self) -> Bool {
 		match self {
@@ -68,6 +75,7 @@ def FieldKind {
 		}
 	}
 
+	@Inline
 	@NoGC
 	fun IsDow(self) -> Bool {
 		match self {
@@ -77,16 +85,19 @@ def FieldKind {
 	}
 }
 
+@Inline
 @NoGC
 fun IsAsciiSpace(b: U8) -> Bool {
 	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
 }
 
+@Inline
 @NoGC
 fun IsDigitByte(b: U8) -> Bool {
 	b >= b'0' && b <= b'9'
 }
 
+@Inline
 @NoGC
 fun AsciiUpper(b: U8) -> U8 {
 	if b >= b'a' && b <= b'z' {
@@ -95,35 +106,21 @@ fun AsciiUpper(b: U8) -> U8 {
 	b
 }
 
-/// Tokenizes an expression on ASCII whitespace, enforcing the byte and field_count budgets.
-fun TokenizeFields(expr: String) -> List[String] ! CronError {
-	if expr.Len() > MAX_EXPR_BYTES {
-		return .Err(CronError.Syntax("expression exceeds " + MAX_EXPR_BYTES.ToString() + " bytes"))
+@Inline
+@NoGC
+fun SliceEqLiteral(bytes: Slice[U8], start: I64, end: I64, lit: String) -> Bool {
+	let len = end - start
+	if len != lit.Len() {
+		return false
 	}
-	let bytes = expr.Bytes()
-	let n = bytes.Len()
-	let tokens: List[String] = []
 	var i: I64 = 0
-	for i < n && IsAsciiSpace(bytes[i]) {
+	for i < len {
+		if bytes[start + i] != lit.ByteAt(i) {
+			return false
+		}
 		i += 1
 	}
-	for i < n {
-		let start = i
-		for i < n && !IsAsciiSpace(bytes[i]) {
-			i += 1
-		}
-		if tokens.Len() >= MAX_FIELDS + 2 {
-			return .Err(CronError.Syntax("too many fields"))
-		}
-		tokens.Push(String.FromBytes(bytes[start..i]))
-		for i < n && IsAsciiSpace(bytes[i]) {
-			i += 1
-		}
-	}
-	if tokens.Len() == 0 {
-		return .Err(CronError.Syntax("empty expression"))
-	}
-	.Ok(tokens)
+	true
 }
 
 /// Parses a non-negative decimal integer in `bytes[start..end]` with a small overflow cap.
@@ -148,45 +145,54 @@ fun ParseSmallInt(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> I6
 }
 
 /// Matches a 3-letter English month abbreviation (`JAN..DEC`) case-insensitively.
+@Inline
 @NoGC
 fun MatchMonthName(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 	if end - start != 3 {
 		return -1
 	}
-	let names: Slice[U8] = b"JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
-	let b0 = AsciiUpper(bytes[start])
-	let b1 = AsciiUpper(bytes[start + 1])
-	let b2 = AsciiUpper(bytes[start + 2])
-	var i: I64 = 0
-	for i < 12 {
-		let off = i * 3
-		if names[off] == b0 && names[off + 1] == b1 && names[off + 2] == b2 {
-			return i + 1
-		}
-		i += 1
+	let b0 = AsciiUpper(bytes[start]) as U32
+	let b1 = AsciiUpper(bytes[start + 1]) as U32
+	let b2 = AsciiUpper(bytes[start + 2]) as U32
+	let tag = (b0 << 16u32) | (b1 << 8u32) | b2
+	match tag {
+		0x4A414Eu32 => 1 // JAN
+		0x464542u32 => 2 // FEB
+		0x4D4152u32 => 3 // MAR
+		0x415052u32 => 4 // APR
+		0x4D4159u32 => 5 // MAY
+		0x4A554Eu32 => 6 // JUN
+		0x4A554Cu32 => 7 // JUL
+		0x415547u32 => 8 // AUG
+		0x534550u32 => 9 // SEP
+		0x4F4354u32 => 10 // OCT
+		0x4E4F56u32 => 11 // NOV
+		0x444543u32 => 12 // DEC
+		_ => -1
 	}
-	-1
 }
 
 /// Matches a 3-letter English weekday abbreviation (`SUN..SAT`) case-insensitively.
+@Inline
 @NoGC
 fun MatchDowName(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 	if end - start != 3 {
 		return -1
 	}
-	let names: Slice[U8] = b"SUNMONTUEWEDTHUFRISAT"
-	let b0 = AsciiUpper(bytes[start])
-	let b1 = AsciiUpper(bytes[start + 1])
-	let b2 = AsciiUpper(bytes[start + 2])
-	var i: I64 = 0
-	for i < 7 {
-		let off = i * 3
-		if names[off] == b0 && names[off + 1] == b1 && names[off + 2] == b2 {
-			return i
-		}
-		i += 1
+	let b0 = AsciiUpper(bytes[start]) as U32
+	let b1 = AsciiUpper(bytes[start + 1]) as U32
+	let b2 = AsciiUpper(bytes[start + 2]) as U32
+	let tag = (b0 << 16u32) | (b1 << 8u32) | b2
+	match tag {
+		0x53554Eu32 => 0 // SUN
+		0x4D4F4Eu32 => 1 // MON
+		0x545545u32 => 2 // TUE
+		0x574544u32 => 3 // WED
+		0x544855u32 => 4 // THU
+		0x465249u32 => 5 // FRI
+		0x534154u32 => 6 // SAT
+		_ => -1
 	}
-	-1
 }
 
 /// Parses one value (number or allowed name), bounds-checks it, and preserves `7` for dow ranges.
@@ -194,15 +200,17 @@ fun ParseAtom(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> I64 ! 
 	if start >= end {
 		return .Err(CronError.Syntax("empty value in " + kind.Label()))
 	}
-	if kind.IsMonth() {
-		let named = MatchMonthName(bytes, start, end)
-		if named >= 0 {
-			return .Ok(named)
-		}
-	} else if kind.IsDow() {
-		let named = MatchDowName(bytes, start, end)
-		if named >= 0 {
-			return .Ok(named)
+	if !IsDigitByte(bytes[start]) {
+		if kind.IsMonth() {
+			let named = MatchMonthName(bytes, start, end)
+			if named >= 0 {
+				return .Ok(named)
+			}
+		} else if kind.IsDow() {
+			let named = MatchDowName(bytes, start, end)
+			if named >= 0 {
+				return .Ok(named)
+			}
 		}
 	}
 	let raw = try ParseSmallInt(bytes, start, end, kind)
@@ -213,6 +221,7 @@ fun ParseAtom(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> I64 ! 
 }
 
 /// Computes the bit for value `v`, mapping weekday `7` onto Sunday (`0`).
+@Inline
 @NoGC
 fun BitFor(v: I64, kind: FieldKind) -> U64 {
 	var idx = v
@@ -222,40 +231,56 @@ fun BitFor(v: I64, kind: FieldKind) -> U64 {
 	(1 as U64) << (idx as U64)
 }
 
+/// Full bitmask for `*` with step 1 for each `FieldKind`.
+@Inline
+@NoGC
+fun FullFieldMask(kind: FieldKind) -> U64 {
+	match kind {
+		.Second => 0x0FFFFFFFFFFFFFFFu64
+		.Minute => 0x0FFFFFFFFFFFFFFFu64
+		.Hour => 0x00FFFFFFu64
+		.DayOfMonth => 0xFFFFFFFEu64
+		.Month => 0x1FFEu64
+		.DayOfWeek => 0x7Fu64
+	}
+}
+
 /// Parses one comma-separated item (base[/step]) into a field bitmask.
 fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! CronError {
 	if start >= end {
 		return .Err(CronError.Syntax("empty list item in " + kind.Label()))
 	}
-	// Locate the single optional '/'.
+	// Fast path for bare `*`.
+	if end - start == 1 && bytes[start] == b'*' {
+		return .Ok(FullFieldMask(kind))
+	}
+	// Locate the single optional '/' and optional '-' in one pass.
 	var slash: I64 = -1
+	var dash: I64 = -1
 	var i = start
 	for i < end {
-		if bytes[i] == b'/' {
+		let b = bytes[i]
+		if b == b'/' {
 			if slash >= 0 {
 				return .Err(CronError.Syntax("multiple '/' in " + kind.Label()))
 			}
 			slash = i
+		} else if b == b'-' && slash < 0 {
+			if dash >= 0 {
+				return .Err(CronError.Syntax("multiple '-' in " + kind.Label()))
+			}
+			dash = i
 		}
 		i += 1
 	}
 	let baseEnd = if slash >= 0 { slash } else { end }
+	var step: I64 = 1
 	if slash >= 0 {
 		let stepStart = slash + 1
 		if stepStart >= end {
 			return .Err(CronError.Syntax("empty step in " + kind.Label()))
 		}
-		var j = stepStart
-		for j < end {
-			if !IsDigitByte(bytes[j]) {
-				return .Err(CronError.Syntax("non-numeric step in " + kind.Label()))
-			}
-			j += 1
-		}
-	}
-	var step: I64 = 1
-	if slash >= 0 {
-		let parsedStep = try ParseSmallInt(bytes, slash + 1, end, kind)
+		let parsedStep = try ParseSmallInt(bytes, stepStart, end, kind)
 		if parsedStep <= 0 {
 			return .Err(CronError.Syntax("step must be positive in " + kind.Label()))
 		}
@@ -263,6 +288,9 @@ fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! 
 	}
 	// Star base.
 	if baseEnd - start == 1 && bytes[start] == b'*' {
+		if step == 1 {
+			return .Ok(FullFieldMask(kind))
+		}
 		let lo = kind.Min()
 		let hi = kind.StepMax()
 		var mask: U64 = 0
@@ -274,17 +302,6 @@ fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! 
 		return .Ok(mask)
 	}
 	// Range base.
-	var dash: I64 = -1
-	var k = start
-	for k < baseEnd {
-		if bytes[k] == b'-' {
-			if dash >= 0 {
-				return .Err(CronError.Syntax("multiple '-' in " + kind.Label()))
-			}
-			dash = k
-		}
-		k += 1
-	}
 	if dash >= 0 {
 		if dash == start || dash + 1 >= baseEnd {
 			return .Err(CronError.Syntax("malformed range in " + kind.Label()))
@@ -325,19 +342,21 @@ fun ParseItem(bytes: Slice[U8], start: I64, end: I64, kind: FieldKind) -> U64 ! 
 	.Ok(mask)
 }
 
-/// Parses a full field string (comma-separated items) into a bitmask.
-fun ParseField(field: String, kind: FieldKind) -> U64 ! CronError {
-	let bytes = field.Bytes()
-	let n = bytes.Len()
-	if n == 0 {
+/// Parses a full field slice `bytes[fStart..fEnd]` (comma-separated items) into a bitmask without allocating.
+fun ParseFieldSlice(bytes: Slice[U8], fStart: I64, fEnd: I64, kind: FieldKind) -> U64 ! CronError {
+	if fStart >= fEnd {
 		return .Err(CronError.Syntax("empty " + kind.Label() + " field"))
 	}
+	// Ultra-fast single-char `*` check.
+	if fEnd - fStart == 1 && bytes[fStart] == b'*' {
+		return .Ok(FullFieldMask(kind))
+	}
 	var mask: U64 = 0
-	var start: I64 = 0
+	var start = fStart
 	var done = false
 	for !done {
 		var end = start
-		for end < n && bytes[end] != b',' {
+		for end < fEnd && bytes[end] != b',' {
 			end += 1
 		}
 		if end == start {
@@ -345,11 +364,11 @@ fun ParseField(field: String, kind: FieldKind) -> U64 ! CronError {
 		}
 		let itemMask = try ParseItem(bytes, start, end, kind)
 		mask = mask | itemMask
-		if end == n {
+		if end == fEnd {
 			done = true
 		} else {
 			start = end + 1
-			if start >= n {
+			if start >= fEnd {
 				return .Err(CronError.Syntax("trailing comma in " + kind.Label()))
 			}
 		}
@@ -357,43 +376,129 @@ fun ParseField(field: String, kind: FieldKind) -> U64 ! CronError {
 	.Ok(mask)
 }
 
-/// Expands a supported `@macro` token into its canonical field list.
-fun ExpandMacro(name: String) -> List[String] ! CronError {
-	if name == "@hourly" {
-		return .Ok(["0", "*", "*", "*", "*"])
+/// Directly constructs a `CronSchedule` for a supported `@macro` with zero allocations.
+fun ParseMacroSchedule(bytes: Slice[U8], start: I64, end: I64, offsetSec: I64) -> CronSchedule ! CronError {
+	let allHours: U32 = 0x00FFFFFFu32
+	let allDom: U32 = 0xFFFFFFFEu32
+	let allMon: U16 = 0x1FFEu16
+	let allDow: U8 = 0x7Fu8
+	if SliceEqLiteral(bytes, start, end, "@hourly") {
+		return .Ok(CronSchedule{
+			sec: 1u64
+			min: 1u64
+			hour: allHours
+			dom: allDom
+			mon: allMon
+			dow: allDow
+			offsetSec: offsetSec
+			hasSeconds: false
+			domRestricted: false
+			dowRestricted: false
+		})
 	}
-	if name == "@daily" || name == "@midnight" {
-		return .Ok(["0", "0", "*", "*", "*"])
+	if SliceEqLiteral(bytes, start, end, "@daily") || SliceEqLiteral(bytes, start, end, "@midnight") {
+		return .Ok(CronSchedule{
+			sec: 1u64
+			min: 1u64
+			hour: 1u32
+			dom: allDom
+			mon: allMon
+			dow: allDow
+			offsetSec: offsetSec
+			hasSeconds: false
+			domRestricted: false
+			dowRestricted: false
+		})
 	}
-	if name == "@weekly" {
-		return .Ok(["0", "0", "*", "*", "0"])
+	if SliceEqLiteral(bytes, start, end, "@weekly") {
+		return .Ok(CronSchedule{
+			sec: 1u64
+			min: 1u64
+			hour: 1u32
+			dom: allDom
+			mon: allMon
+			dow: 1u8
+			offsetSec: offsetSec
+			hasSeconds: false
+			domRestricted: false
+			dowRestricted: true
+		})
 	}
-	if name == "@monthly" {
-		return .Ok(["0", "0", "1", "*", "*"])
+	if SliceEqLiteral(bytes, start, end, "@monthly") {
+		return .Ok(CronSchedule{
+			sec: 1u64
+			min: 1u64
+			hour: 1u32
+			dom: 2u32
+			mon: allMon
+			dow: allDow
+			offsetSec: offsetSec
+			hasSeconds: false
+			domRestricted: true
+			dowRestricted: false
+		})
 	}
-	if name == "@yearly" || name == "@annually" {
-		return .Ok(["0", "0", "1", "1", "*"])
+	if SliceEqLiteral(bytes, start, end, "@yearly") || SliceEqLiteral(bytes, start, end, "@annually") {
+		return .Ok(CronSchedule{
+			sec: 1u64
+			min: 1u64
+			hour: 1u32
+			dom: 2u32
+			mon: 2u16
+			dow: allDow
+			offsetSec: offsetSec
+			hasSeconds: false
+			domRestricted: true
+			dowRestricted: false
+		})
 	}
-	.Err(CronError.Syntax("unsupported macro: " + name))
+	.Err(CronError.Syntax("unsupported macro: " + String.FromBytes(bytes[start..end])))
 }
 
-/// Internal parse implementation shared by top-level and `Cron.*` convenience entries.
-fun ParseScheduleWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
-	let tokens = try TokenizeFields(expr)
-	var fields = tokens
-	if tokens[0].StartsWith("@") {
-		if tokens.Len() != 1 {
+/// Zero-allocation slice parse implementation shared by `Parse`, `ParseWithOffset`, and `ParseSlice`.
+fun ParseScheduleBytesWith(bytes: Slice[U8], offsetSec: I64) -> CronSchedule ! CronError {
+	let n = bytes.Len()
+	if n > MAX_EXPR_BYTES {
+		return .Err(CronError.Syntax("expression exceeds " + MAX_EXPR_BYTES.ToString() + " bytes"))
+	}
+	var starts: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var ends: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < n && IsAsciiSpace(bytes[i]) {
+		i += 1
+	}
+	for i < n {
+		let start = i
+		for i < n && !IsAsciiSpace(bytes[i]) {
+			i += 1
+		}
+		if count >= MAX_FIELDS + 2 {
+			return .Err(CronError.Syntax("too many fields"))
+		}
+		starts[count] = start
+		ends[count] = i
+		count += 1
+		for i < n && IsAsciiSpace(bytes[i]) {
+			i += 1
+		}
+	}
+	if count == 0 {
+		return .Err(CronError.Syntax("empty expression"))
+	}
+	if bytes[starts[0]] == b'@' {
+		if count != 1 {
 			return .Err(CronError.Syntax("macro must be the only token"))
 		}
-		fields = try ExpandMacro(tokens[0])
+		return ParseMacroSchedule(bytes, starts[0], ends[0], offsetSec)
 	}
 	var hasSeconds = false
-	if fields.Len() == 5 {
+	if count == 5 {
 		hasSeconds = false
-	} else if fields.Len() == 6 {
+	} else if count == 6 {
 		hasSeconds = true
 	} else {
-		return .Err(CronError.Syntax("expected 5 or 6 fields, got " + fields.Len().ToString()))
+		return .Err(CronError.Syntax("expected 5 or 6 fields, got " + count.ToString()))
 	}
 	var secMask: U64 = 1
 	var minMask: U64 = 0
@@ -402,18 +507,18 @@ fun ParseScheduleWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError 
 	var monMask: U64 = 0
 	var dowMask: U64 = 0
 	if hasSeconds {
-		secMask = try ParseField(fields[0], .Second)
-		minMask = try ParseField(fields[1], .Minute)
-		hourMask = try ParseField(fields[2], .Hour)
-		domMask = try ParseField(fields[3], .DayOfMonth)
-		monMask = try ParseField(fields[4], .Month)
-		dowMask = try ParseField(fields[5], .DayOfWeek)
+		secMask = try ParseFieldSlice(bytes, starts[0], ends[0], .Second)
+		minMask = try ParseFieldSlice(bytes, starts[1], ends[1], .Minute)
+		hourMask = try ParseFieldSlice(bytes, starts[2], ends[2], .Hour)
+		domMask = try ParseFieldSlice(bytes, starts[3], ends[3], .DayOfMonth)
+		monMask = try ParseFieldSlice(bytes, starts[4], ends[4], .Month)
+		dowMask = try ParseFieldSlice(bytes, starts[5], ends[5], .DayOfWeek)
 	} else {
-		minMask = try ParseField(fields[0], .Minute)
-		hourMask = try ParseField(fields[1], .Hour)
-		domMask = try ParseField(fields[2], .DayOfMonth)
-		monMask = try ParseField(fields[3], .Month)
-		dowMask = try ParseField(fields[4], .DayOfWeek)
+		minMask = try ParseFieldSlice(bytes, starts[0], ends[0], .Minute)
+		hourMask = try ParseFieldSlice(bytes, starts[1], ends[1], .Hour)
+		domMask = try ParseFieldSlice(bytes, starts[2], ends[2], .DayOfMonth)
+		monMask = try ParseFieldSlice(bytes, starts[3], ends[3], .Month)
+		dowMask = try ParseFieldSlice(bytes, starts[4], ends[4], .DayOfWeek)
 	}
 	let allDom: U64 = 0xFFFFFFFE as U64 // bits 1..31
 	let allDow: U64 = 0x7F as U64 // bits 0..6
@@ -431,17 +536,32 @@ fun ParseScheduleWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError 
 	})
 }
 
+/// Internal parse implementation shared by top-level and `Cron.*` convenience entries.
+fun ParseScheduleWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
+	ParseScheduleBytesWith(expr.Bytes(), offsetSec)
+}
+
+/// Parses a 5-field or 6-field cron expression directly from a UTF-8 byte slice with fixed UTC offset.
+pub fun ParseSliceWithOffset(expr: Slice[U8], offsetSec: I64) -> CronSchedule ! CronError {
+	ParseScheduleBytesWith(expr, offsetSec)
+}
+
+/// Parses a 5-field or 6-field cron expression directly from a UTF-8 byte slice using UTC (`offsetSec = 0`).
+pub fun ParseSlice(expr: Slice[U8]) -> CronSchedule ! CronError {
+	ParseScheduleBytesWith(expr, 0)
+}
+
 /// Parses a 5-field or 6-field cron expression with a fixed UTC offset in seconds.
 pub fun ParseWithOffset(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
-	ParseScheduleWith(expr, offsetSec)
+	ParseScheduleBytesWith(expr.Bytes(), offsetSec)
 }
 
 /// Alias for [`ParseWithOffset`].
 pub fun ParseWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
-	ParseScheduleWith(expr, offsetSec)
+	ParseScheduleBytesWith(expr.Bytes(), offsetSec)
 }
 
 /// Parses a cron expression using UTC (`offsetSec = 0`).
 pub fun Parse(expr: String) -> CronSchedule ! CronError {
-	ParseScheduleWith(expr, 0)
+	ParseScheduleBytesWith(expr.Bytes(), 0)
 }

@@ -17,13 +17,14 @@ Pure-Lin, zero-dependency Sans-IO cron expression parser and lightweight corouti
 - **Named months and weekdays**: `JAN..DEC` and `SUN..SAT`, case-insensitive (`SUN = 0 ... SAT = 6`, numeric `7` also maps to Sunday).
 - **Macros**: `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly` (and the `@annually` alias).
 - **Standard `dom`/`dow` OR semantics**: when both day-of-month and day-of-week are restricted, a date matches if **either** matches; when only one is restricted only that field applies; when neither is restricted every day matches.
-- **Deterministic Sans-IO evaluation**: `NextAfter(unixSec) -> I64 ! CronError`, `NextN(unixSec, count) -> List[I64] ! CronError`, and `MatchesAt(unixSec) -> Bool` are pure functions of Unix seconds with no global clock or OS timezone access.
-- **Fixed-offset timezones**: `ParseWith(expr, offsetSec)` (for example `+28800` for UTC+8 Beijing time) evaluates local calendar fields with a constant offset and returns UTC instants.
-- **Bounded search, never infinite loops**: `NextAfter` scans at most `8 * 366 + 2` days (covering leap years and `Feb 29` across 4/8-year gaps). Impossible dates such as `0 0 30 2 *` return `.Err(.Unreachable)` deterministically.
+- **Deterministic Sans-IO evaluation**: `NextAfter(unixSec) -> I64 ! CronError`, `NextN(unixSec, count) -> List[I64] ! CronError`, zero-allocation `NextNInto(unixSec, count, dst) -> I64 ! CronError`, and `MatchesAt(unixSec) -> Bool` are pure functions of Unix seconds with no global clock or OS timezone access.
+- **Zero-allocation parsing & O(1) bitmask stepping**: `Parse` / `ParseSlice` / `ParseSliceWithOffset` scan fields directly from UTF-8 bytes without intermediate token strings, and `NextAfter` / `NextN` / `NextNInto` jump across seconds, minutes, hours, days, and months via `core.bits.TrailingZeros64`.
+- **Fixed-offset timezones**: `ParseWith(expr, offsetSec)` / `ParseSliceWithOffset(bytes, offsetSec)` (for example `+28800` for UTC+8 Beijing time) evaluate local calendar fields with a constant offset and returns UTC instants.
+- **Bounded search, never infinite loops**: `NextAfter` caps its search horizon at `8 * 366 + 2` days (covering leap years and `Feb 29` across 4/8-year century gaps such as `2096 -> 2104`). Impossible dates such as `0 0 30 2 *` return `.Err(.Unreachable)` deterministically.
 - **Explicit whitelist scheduler**: `Scheduler` runs a lightweight background coroutine and dispatches only handler names present in the caller's `Map[String, JobFn]`; there is no string reflection, dynamic evaluation, or code loading. Duplicate task IDs and unknown handlers are rejected with structured errors.
 - **Overlap control and lifecycle**: `OverlapPolicy.Skip` / `OverlapPolicy.Allow`, global `Pause`/`Resume`, per-task `PauseTask`/`ResumeTask`, asynchronous `RunNow`, and idempotent `Stop` that exits the loop in well under 500 ms.
 - **Structured errors**: `CronError { kind; message }` with `CronErrorKind` (`Syntax`, `OutOfRange`, `Unreachable`, `DuplicateJob`, `UnknownJob`, `Closed`) and `ToString()` prefixed with `"cron: "`.
-- **Pure Lin, zero dependencies, zero unsafe**: only `core.math` / `std.time` on the implementation side; no FFI, no `@Extern`/`@Link`, no `unsafe`, no global mutable state, no filesystem or network calls.
+- **Pure Lin, zero dependencies, zero unsafe**: only `core.bits` / `core.math` / `std.time` on the implementation side; no FFI, no `@Extern`/`@Link`, no `unsafe`, no global mutable state, no filesystem or network calls.
 
 ### Quick Start
 
@@ -97,8 +98,8 @@ fun SchedulerExample() {
 ### Public API
 
 - `errors.lin`: `CronErrorKind`, `CronError` (`New`, kind constructors, `ToString` with `"cron: "` prefix).
-- `parser.lin`: `Parse(expr)`, `ParseWith(expr, offsetSec)`. `MAX_EXPR_BYTES = 512`.
-- `cron.lin`: `CronSchedule` (`OffsetSec`, `HasSeconds`, `MatchesAt`, `NextAfter`, `NextN`) and `Cron` namespace (`Cron.Parse`, `Cron.ParseWith`, `Cron.NextAfter`, `Cron.NextN`, `Cron.MatchesAt`).
+- `parser.lin`: `Parse(expr)`, `ParseWith(expr, offsetSec)`, `ParseWithOffset(expr, offsetSec)`, `ParseSlice(expr)`, `ParseSliceWithOffset(expr, offsetSec)`. `MAX_EXPR_BYTES = 512`.
+- `cron.lin`: `CronSchedule` (`OffsetSec`, `HasSeconds`, `MatchesAt`, `NextAfter`, `NextN`, `NextNInto`) and `Cron` namespace (`Cron.Parse`, `Cron.ParseSlice`, `Cron.ParseSliceWithOffset`, `Cron.ParseWith`, `Cron.ParseWithOffset`, `Cron.NextAfter`, `Cron.NextN`, `Cron.MatchesAt`).
 - `scheduler.lin`: `JobFn = () -> Unit`, `OverlapPolicy { Skip; Allow }`, `SchedulerOptions { offsetSec = 0; overlap = .Skip; pollMs = 20 }`, `TaskStats { runs; skips; inFlight; paused }`, `Scheduler` (`New`, `NewWithClock`, `Schedule`, `Start`, `RunNow`, `Pause`, `Resume`, `PauseTask`, `ResumeTask`, `Stop`, `Stats`, `IsStopped`, `IsStarted`), and `NewScheduler` convenience.
 - `calendar.lin`: pure proleptic Gregorian civil-date helpers used by the evaluator.
 
@@ -137,25 +138,27 @@ fun SchedulerExample() {
 
 ### Performance Baselines
 
-Measured with the isolated official `Lin 0.20.2` toolchain on `aarch64-macos`:
+Measured with the official `Lin 0.22.0-rc.1` toolchain (`--opt speed`) on `aarch64-macos`:
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 200ms
 ```
 
-| Benchmark | Median | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchParse5Field` | 8.9 µs | 6.6% | 321 B | 8 |
-| `BenchNextAfterComplex` | 34.8 µs | 20.0% | 0 B | 0 |
-| `BenchNext100Occurrences` | 91.8 µs | 16.6% | 933 B | 2 |
-| `BenchMatchesAt` | 120.4 ns | 14.6% | 0 B | 0 |
+| Benchmark | `0.1.3` Median | `0.1.4` Median | Speedup | `0.1.4` B/op | `0.1.4` allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchParse5Field` | 1.4 µs (323 B / 8a) | 411.6 ns | **3.40×** | 0 B | 0 |
+| `BenchParseSlice5Field` | — | 408.2 ns | — | 0 B | 0 |
+| `BenchNextAfterComplex` | 8.1 µs (0 B / 0a) | 179.9 ns | **45.0×** | 0 B | 0 |
+| `BenchNext100Occurrences` | 11.8 µs (957 B / 2a) | 1.9 µs | **6.21×** | 948 B | 2 |
+| `BenchNext100Into` | — | 1.8 µs | **6.56× vs `NextN`** | 0 B | 0 |
+| `BenchMatchesAt` | 25.8 ns (0 B / 0a) | 18.1 ns | **1.43×** | 0 B | 0 |
 
-Baseline notes (honest measurements, no benchmark-only shortcuts):
+Baseline notes (honest measurements, 100% safe pure Lin with zero `unsafe`, no benchmark-only shortcuts):
 
-- `BenchParse5Field` rotates across 8 five-field expressions; allocations come from tokenizing field substrings before building the immutable bitmask schedule.
-- `BenchNextAfterComplex` rotates across 4 schedules including `0 0 29 2 *`, whose search may scan day-by-day for up to four years; the day loop is allocation-free.
-- `BenchNext100Occurrences` rotates 4 start instants and computes `NextN(base, 100)`; 2 allocations correspond to the result list allocation and backing growth.
-- `BenchMatchesAt` rotates 8 timestamps and is a pure bitmask + civil-date conversion path with zero allocations.
+- `BenchParse5Field` / `BenchParseSlice5Field` rotate across 8 five-field expressions; the stack-span slice tokenizer eliminates intermediate token string allocations (`8 -> 0 allocs/op`).
+- `BenchNextAfterComplex` rotates across 4 schedules including `0 0 29 2 *`; O(1) bitmask `TrailingZeros64` jumps across time, day-of-month, day-of-week, and month replace day-by-day scanning while keeping the exact 8-year horizon and leap-year semantics.
+- `BenchNext100Occurrences` / `BenchNext100Into` rotate 4 start instants and compute 100 occurrences with warm calendar state; `NextNInto` reuses a caller-supplied `List[I64]` with `0 B / 0 allocs` and atomic rollback on error.
+- `BenchMatchesAt` rotates 8 timestamps and skips civil-date conversion when the schedule matches all months without day-of-month restrictions.
 - All benchmarks consume their results with `b.Keep(...)`; numeric values are host-load dependent.
 
 ### Known Limitations

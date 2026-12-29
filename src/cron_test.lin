@@ -476,3 +476,144 @@ fun TestCronSixFieldBoundariesAndStrictRejections(t: ^testing.Test) {
 	CronTestAssertParseErr(t, "* * * MON *", .Syntax)
 	CronTestAssertParseErr(t, "* * * * JAN", .Syntax)
 }
+
+@Test
+fun TestCronParseSliceAndNextNIntoParity(t: ^testing.Test) {
+	// ParseSlice / ParseSliceWithOffset / Cron.ParseSlice* parity across 5-field, 6-field, and macros.
+	let exprs: List[String] = [
+		"*/5 * * * *", "0 9-17 * * MON-FRI", "15,45 0,12 1 JAN,JUL *", "0 0 13 * 5",
+		"30 8-18 * * 1-5", "0 0 29 2 *", "10-50/10 */2 * * *", "59 23 31 12 *",
+		"15,45 0,30 9-17 * * MON-FRI", "30 0 0 * * *", "@hourly", "@daily", "@midnight", "@weekly",
+		"@monthly", "@yearly", "@annually",
+	]
+	var i: I64 = 0
+	for i < exprs.Len() {
+		let expr = exprs[i]
+		let a = t.AssertOk(ParseWithOffset(expr, 28800))
+		let b = t.AssertOk(ParseSliceWithOffset(expr.Bytes(), 28800))
+		let c = t.AssertOk(Cron.ParseSliceWithOffset(expr.Bytes(), 28800))
+		t.Equal(b.sec, a.sec, "ParseSlice sec parity: " + expr)
+		t.Equal(b.min, a.min, "ParseSlice min parity: " + expr)
+		t.Equal(b.hour, a.hour, "ParseSlice hour parity: " + expr)
+		t.Equal(b.dom, a.dom, "ParseSlice dom parity: " + expr)
+		t.Equal(b.mon, a.mon, "ParseSlice mon parity: " + expr)
+		t.Equal(b.dow, a.dow, "ParseSlice dow parity: " + expr)
+		t.Equal(b.offsetSec, a.offsetSec, "ParseSlice offsetSec parity: " + expr)
+		t.Equal(b.hasSeconds, a.hasSeconds, "ParseSlice hasSeconds parity: " + expr)
+		t.Equal(b.domRestricted, a.domRestricted, "ParseSlice domRestricted parity: " + expr)
+		t.Equal(b.dowRestricted, a.dowRestricted, "ParseSlice dowRestricted parity: " + expr)
+		t.Equal(c.sec, a.sec, "Cron.ParseSliceWithOffset parity: " + expr)
+		let utc = t.AssertOk(ParseSlice(expr.Bytes()))
+		let utcNs = t.AssertOk(Cron.ParseSlice(expr.Bytes()))
+		t.Equal(utc.offsetSec, 0, "ParseSlice UTC offset")
+		t.Equal(utcNs.min, utc.min, "Cron.ParseSlice min parity")
+		i += 1
+	}
+
+	// ParseSlice error parity.
+	match ParseSlice(b"60 * * * *") {
+		.Ok(_) => t.Fail("expected OutOfRange from ParseSlice")
+		.Err(e) => t.Equal(e.kind, .OutOfRange)
+	}
+	match ParseSlice(b"@unknown") {
+		.Ok(_) => t.Fail("expected Syntax from ParseSlice")
+		.Err(e) => t.Equal(e.kind, .Syntax)
+	}
+
+	// NextNInto preserves existing prefix, matches iterative NextAfter & NextN exactly, and works with buffer reuse.
+	let dst = List[I64].New()
+	dst.Push(-999)
+	dst.Push(-888)
+	let sc = CronTestParseOk(t, "15,45 0,30 8-18 1,15,28-31 JAN,FEB,DEC FRI")
+	let base = CronTestUtc(2023, 12, 30, 12, 0, 0)
+	let added = t.AssertOk(sc.NextNInto(base, 40, dst))
+	t.Equal(added, 40, "NextNInto added count")
+	t.Equal(dst.Len(), 42, "NextNInto preserved 2-element prefix")
+	t.Equal(dst[0], -999, "prefix[0] intact")
+	t.Equal(dst[1], -888, "prefix[1] intact")
+
+	let direct = t.AssertOk(sc.NextN(base, 40))
+	var cursor = base
+	var k: I64 = 0
+	for k < 40 {
+		let step = CronTestNext(t, sc, cursor)
+		t.Equal(dst[k + 2], step, "NextNInto matches iterative NextAfter at " + k.ToString())
+		t.Equal(direct[k], step, "NextN matches iterative NextAfter at " + k.ToString())
+		t.Assert(sc.MatchesAt(step), "MatchesAt agrees with NextNInto at " + k.ToString())
+		t.Assert(!sc.MatchesAt(step - 1), "step-1 does not match at " + k.ToString())
+		cursor = step
+		k += 1
+	}
+
+	// Atomic rollback on NextNInto errors (prefix must remain untouched).
+	let preLen = dst.Len()
+	let impossible = CronTestParseOk(t, "0 0 30 2 *")
+	match impossible.NextNInto(base, 5, dst) {
+		.Ok(_) => t.Fail("expected Unreachable for 0 0 30 2 *")
+		.Err(e) => t.Equal(e.kind, .Unreachable)
+	}
+	t.Equal(dst.Len(), preLen, "dst unchanged after Unreachable")
+	match sc.NextNInto(base, -1, dst) {
+		.Ok(_) => t.Fail("expected OutOfRange for negative count")
+		.Err(e) => t.Equal(e.kind, .OutOfRange)
+	}
+	t.Equal(dst.Len(), preLen, "dst unchanged after negative count")
+	match sc.NextNInto(base, 1000001, dst) {
+		.Ok(_) => t.Fail("expected OutOfRange for over-budget count")
+		.Err(e) => t.Equal(e.kind, .OutOfRange)
+	}
+	t.Equal(dst.Len(), preLen, "dst unchanged after over-budget count")
+	t.Equal(t.AssertOk(impossible.NextNInto(base, 0, dst)), 0, "count 0 returns 0")
+	t.Equal(dst.Len(), preLen, "dst unchanged after count 0")
+}
+
+@Test
+fun TestCronNegativeTimestampsOffsetsAndNextNParity(t: ^testing.Test) {
+	// Pre-1970 negative timestamps + positive/negative fixed UTC offsets + 6-field + OR semantics.
+	let cases: List[String] = [
+		"0 9 * * MON-FRI", "0 0 13 * 5", "0 0 29 2 *", "30 15,45 23,0 * * *",
+		"0 0 1,15 JAN,FEB,JUL *", "*/15 0-23 * * *",
+	]
+	let offsets: List[I64] = [0, 28800, -18000]
+	let starts: List[I64] = [-86401, -1, 0, CronTestUtc(2096, 2, 28, 23, 59, 0)]
+	var ci: I64 = 0
+	for ci < cases.Len() {
+		var oi: I64 = 0
+		for oi < offsets.Len() {
+			let sc = t.AssertOk(ParseWithOffset(cases[ci], offsets[oi]))
+			var si: I64 = 0
+			for si < starts.Len() {
+				let occ = t.AssertOk(sc.NextN(starts[si], 12))
+				t.Equal(occ.Len(), 12, "NextN returned 12 occurrences")
+				var cur = starts[si]
+				var j: I64 = 0
+				for j < 12 {
+					let want = CronTestNext(t, sc, cur)
+					t.Equal(occ[j], want, "NextN == iterative NextAfter for " + cases[ci])
+					t.Assert(occ[j] > cur, "strictly increasing")
+					t.Assert(sc.MatchesAt(occ[j]), "MatchesAt true for occurrence")
+					cur = want
+					j += 1
+				}
+				si += 1
+			}
+			oi += 1
+		}
+		ci += 1
+	}
+
+	// Overflow boundary: NextAfter / NextNInto near MAX_I64 fails closed without wrapping.
+	let everySec = CronTestParseOk(t, "* * * * * *")
+	match everySec.NextAfter(9223372036854775807) {
+		.Ok(_) => t.Fail("expected Unreachable at MAX_I64")
+		.Err(e) => t.Equal(e.kind, .Unreachable)
+	}
+	let rollbackBuf = List[I64].New()
+	rollbackBuf.Push(42)
+	match everySec.NextNInto(9223372036854775805, 5, rollbackBuf) {
+		.Ok(_) => t.Fail("expected Unreachable when NextNInto hits MAX_I64 mid-stream")
+		.Err(e) => t.Equal(e.kind, .Unreachable)
+	}
+	t.Equal(rollbackBuf.Len(), 1, "mid-stream overflow rolls back partial pushes")
+	t.Equal(rollbackBuf[0], 42, "mid-stream rollback keeps prefix")
+}

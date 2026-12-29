@@ -1,10 +1,12 @@
 //! Immutable parsed cron schedule and deterministic calendar matching / next-run evaluation.
 
+import core.bits
 import core.math
 
 const MAX_I64: I64 = 9223372036854775807
+const MAX_SEARCH_DAYS: I64 = 8 * 366 + 2
 
-/// Immutable parsed cron schedule: six `U64` bitsets plus fixed-offset timezone metadata.
+/// Immutable parsed cron schedule: six bitsets plus fixed-offset timezone metadata.
 ///
 /// A 5-field expression (`min hour dom mon dow`) only matches second `0`; a 6-field
 /// expression (`sec min hour dom mon dow`) matches the parsed seconds field.
@@ -22,9 +24,31 @@ pub struct CronSchedule {
 }
 
 /// Tests whether bit `idx` is set in `mask`.
+@Inline
 @NoGC
 fun HasBit(mask: U64, idx: I64) -> Bool {
 	((mask >> (idx as U64)) & (1 as U64)) != 0 as U64
+}
+
+/// Count trailing zeros of a non-zero `U64` using hardware CTZ intrinsic.
+@Inline
+@NoGC
+fun Ctz64(v: U64) -> I64 {
+	bits.TrailingZeros64(v)
+}
+
+/// Returns the smallest bit index `>= from` set in `mask`, or `-1` if none exists.
+@Inline
+@NoGC
+fun NextBitAtOrAfter(mask: U64, from: I64) -> I64 {
+	if from >= 64 {
+		return -1
+	}
+	let shifted = mask >> (from as U64)
+	if shifted == 0u64 {
+		return -1
+	}
+	from + Ctz64(shifted)
 }
 
 def CronSchedule {
@@ -45,6 +69,7 @@ def CronSchedule {
 	/// When both `dom` and `dow` are restricted (each does not cover its full domain),
 	/// a date matches if either matches (OR). When only one is restricted, only that
 	/// field applies. When neither is restricted, every day matches.
+	@Inline
 	@NoGC
 	fun DateMatches(self, month: I64, day: I64, dow: I64) -> Bool {
 		if !HasBit(self.mon as U64, month) {
@@ -64,47 +89,114 @@ def CronSchedule {
 		true
 	}
 
-	/// Finds the earliest matching second-of-day `>= startSod`, or `-1` if none remains today.
+	/// O(1) bitmask lookup for the earliest matching second-of-day `>= startSod`, or `-1` if none remains today.
+	@Inline
 	@NoGC
 	fun FindNextTime(self, startSod: I64) -> I64 {
+		if self.sec == 0u64 || self.min == 0u64 || self.hour == 0u32 || startSod >= 86400 {
+			return -1
+		}
 		let sh = startSod / 3600
-		let sm = startSod % 3600 / 60
-		let ss = startSod % 60
-		var h = sh
-		for h < 24 {
-			if HasBit(self.hour as U64, h) {
-				var m = if h == sh { sm } else { 0 }
-				for m < 60 {
-					if HasBit(self.min as U64, m) {
-						var s = if h == sh && m == sm { ss } else { 0 }
-						for s < 60 {
-							if HasBit(self.sec, s) {
-								return h * 3600 + m * 60 + s
-							}
-							s += 1
-						}
-					}
-					m += 1
+		let rem = startSod - sh * 3600
+		let sm = rem / 60
+		let ss = rem - sm * 60
+		let hourMask = self.hour as U64
+		if HasBit(hourMask, sh) {
+			if HasBit(self.min, sm) {
+				let s = NextBitAtOrAfter(self.sec, ss)
+				if s >= 0 && s < 60 {
+					return sh * 3600 + sm * 60 + s
 				}
 			}
-			h += 1
+			let m = NextBitAtOrAfter(self.min, sm + 1)
+			if m >= 0 && m < 60 {
+				let s0 = Ctz64(self.sec)
+				return sh * 3600 + m * 60 + s0
+			}
+		}
+		let h = NextBitAtOrAfter(hourMask, sh + 1)
+		if h >= 0 && h < 24 {
+			let m0 = Ctz64(self.min)
+			let s0 = Ctz64(self.sec)
+			return h * 3600 + m0 * 60 + s0
 		}
 		-1
 	}
 
+	/// Computes the earliest day-offset `>= 0` within the current matching month `[dayOfMonth..dim]`,
+	/// or `-1` if no day in the remainder of this month matches.
+	@Inline
+	@NoGC
+	fun DayDeltaInMonth(self, dayOfMonth: I64, dim: I64, dow: I64) -> I64 {
+		if !self.domRestricted && !self.dowRestricted {
+			return 0
+		}
+		if self.domRestricted && !self.dowRestricted {
+			let nextD = NextBitAtOrAfter(self.dom as U64, dayOfMonth)
+			if nextD < 0 || nextD > dim {
+				return -1
+			}
+			return nextD - dayOfMonth
+		}
+		let dm = (self.dow as U64) & 0x7Fu64
+		let dowDelta = if dm == 0u64 {
+			999
+		} else {
+			let rot = (dm >> (dow as U64)) | ((dm << ((7 - dow) as U64)) & 0x7Fu64)
+			let dd = Ctz64(rot)
+			if dayOfMonth + dd <= dim { dd } else { 999 }
+		}
+		if !self.domRestricted {
+			return if dowDelta == 999 { -1 } else { dowDelta }
+		}
+		// Both dom and dow restricted -> OR semantics: pick earliest matching day.
+		let nextD = NextBitAtOrAfter(self.dom as U64, dayOfMonth)
+		let domDelta = if nextD >= 0 && nextD <= dim {
+			nextD - dayOfMonth
+		} else {
+			999
+		}
+		let best = if domDelta < dowDelta {
+			domDelta
+		} else {
+			dowDelta
+		}
+		if best == 999 { -1 } else { best }
+	}
+
 	/// Returns `true` when `unixSec` (UTC seconds) matches this schedule in its fixed offset.
+	@NoGC
 	pub fun MatchesAt(self, unixSec: I64) -> Bool {
 		let local = match unixSec.CheckedAdd(self.offsetSec) {
 			.Some(v) => v
 			.None => return false
 		}
-		let days = FloorDiv(local, 86400)
-		let sod = FloorMod(local, 86400)
+		var days = local / 86400
+		var sod = local - days * 86400
+		if sod < 0 {
+			days -= 1
+			sod += 86400
+		}
 		let h = sod / 3600
-		let mi = sod % 3600 / 60
-		let s = sod % 60
-		if !HasBit(self.sec, s) || !HasBit(self.min as U64, mi) || !HasBit(self.hour as U64, h) {
+		let rem = sod - h * 3600
+		let mi = rem / 60
+		let s = rem - mi * 60
+		if !HasBit(self.sec, s) || !HasBit(self.min, mi) || !HasBit(self.hour as U64, h) {
 			return false
+		}
+		let allMonths = (self.mon & 0x1FFEu16) == 0x1FFEu16
+		if allMonths && !self.domRestricted {
+			if !self.dowRestricted {
+				return true
+			}
+			return HasBit(self.dow as U64, WeekdayFromDays(days))
+		}
+		if self.dowRestricted && !self.domRestricted {
+			if !HasBit(self.dow as U64, WeekdayFromDays(days)) {
+				return false
+			}
+			let d = CivilFromDays(days)
+			return HasBit(self.mon as U64, d.month)
 		}
 		let d = CivilFromDays(days)
 		let dow = WeekdayFromDays(days)
@@ -113,7 +205,8 @@ def CronSchedule {
 
 	/// Returns the earliest matching UTC instant strictly greater than `unixSec`.
 	///
-	/// The search horizon is capped at 8 years (covering leap years and `Feb 29` across
+	/// Uses O(1) bitmask jumps across seconds, minutes, hours, days, and months while
+	/// capping the search horizon at 8 years (covering leap years and `Feb 29` across
 	/// two 4-year cycles). Impossible dates such as `0 0 30 2 *` return `.Unreachable`
 	/// deterministically instead of looping forever.
 	pub fun NextAfter(self, unixSec: I64) -> I64 ! CronError {
@@ -124,40 +217,347 @@ def CronSchedule {
 		if local == MAX_I64 {
 			return .Err(CronError.Unreachable("timestamp overflow"))
 		}
+		if self.sec == 0u64 || self.min == 0u64 || self.hour == 0u32 || (self.mon & 0x1FFEu16) == 0u16 {
+			return .Err(CronError.Unreachable("schedule has an empty field"))
+		}
 		let start = local + 1
-		var day = FloorDiv(start, 86400)
-		var sod = FloorMod(start, 86400)
-		let maxDays: I64 = 8 * 366 + 2
-		var scanned: I64 = 0
-		for scanned <= maxDays {
-			let d = CivilFromDays(day)
-			let dow = WeekdayFromDays(day)
-			if self.DateMatches(d.month, d.day, dow) {
-				let tod = self.FindNextTime(sod)
-				if tod >= 0 {
-					let daySec = match day.CheckedMul(86400) {
-						.Some(v) => v
-						.None => return .Err(CronError.Unreachable("day timestamp overflow"))
-					}
-					let localSec = match daySec.CheckedAdd(tod) {
-						.Some(v) => v
-						.None => return .Err(CronError.Unreachable("local timestamp overflow"))
-					}
-					let utcSec = match localSec.CheckedSub(self.offsetSec) {
-						.Some(v) => v
-						.None => return .Err(CronError.Unreachable("UTC timestamp overflow"))
-					}
-					return .Ok(utcSec)
-				}
+		var day = start / 86400
+		var sod = start - day * 86400
+		if sod < 0 {
+			day -= 1
+			sod += 86400
+		}
+		let startDay = day
+		let monMask = (self.mon as U64) & 0x1FFEu64
+		let firstMon = Ctz64(monMask)
+		let initCivil = CivilFromDays(day)
+		var year = initCivil.year
+		var month = initCivil.month
+		var dom = initCivil.day
+		var dow = WeekdayFromDays(day)
+		let firstTod = Ctz64(self.hour as U64) * 3600 + Ctz64(self.min) * 60 + Ctz64(self.sec)
+
+		for true {
+			if day - startDay > MAX_SEARCH_DAYS {
+				return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
 			}
+			// 1. Month jump if current month is not in `monMask`.
+			if !HasBit(monMask, month) {
+				let nextMon = NextBitAtOrAfter(monMask, month + 1)
+				if nextMon >= 1 && nextMon <= 12 {
+					month = nextMon
+				} else {
+					year += 1
+					month = firstMon
+				}
+				dom = 1
+				day = DaysFromCivil(year, month, 1)
+				if day < startDay || day - startDay > MAX_SEARCH_DAYS {
+					return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+				}
+				dow = WeekdayFromDays(day)
+				sod = 0
+				continue
+			}
+			// 2. Day jump within current matching month.
+			let dim = DaysInMonth(year, month)
+			let delta = self.DayDeltaInMonth(dom, dim, dow)
+			if delta < 0 {
+				// No matching day left in this month -> jump to 1st of next matching month.
+				let nextMon = NextBitAtOrAfter(monMask, month + 1)
+				if nextMon >= 1 && nextMon <= 12 {
+					month = nextMon
+				} else {
+					year += 1
+					month = firstMon
+				}
+				dom = 1
+				day = DaysFromCivil(year, month, 1)
+				if day < startDay || day - startDay > MAX_SEARCH_DAYS {
+					return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+				}
+				dow = WeekdayFromDays(day)
+				sod = 0
+				continue
+			}
+			if delta > 0 {
+				day = match day.CheckedAdd(delta) {
+					.Some(v) => v
+					.None => return .Err(CronError.Unreachable("day overflow"))
+				}
+				if day - startDay > MAX_SEARCH_DAYS {
+					return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+				}
+				dom += delta
+				dow = (dow + delta) % 7
+				sod = 0
+			}
+			// 3. O(1) time-of-day jump.
+			let tod = if sod == 0 {
+				firstTod
+			} else {
+				self.FindNextTime(sod)
+			}
+			if tod >= 0 {
+				let daySec = match day.CheckedMul(86400) {
+					.Some(v) => v
+					.None => return .Err(CronError.Unreachable("day timestamp overflow"))
+				}
+				let localSec = match daySec.CheckedAdd(tod) {
+					.Some(v) => v
+					.None => return .Err(CronError.Unreachable("local timestamp overflow"))
+				}
+				let utcSec = match localSec.CheckedSub(self.offsetSec) {
+					.Some(v) => v
+					.None => return .Err(CronError.Unreachable("UTC timestamp overflow"))
+				}
+				return .Ok(utcSec)
+			}
+			// 4. No matching time left today -> advance to tomorrow 00:00:00.
 			day = match day.CheckedAdd(1) {
 				.Some(v) => v
 				.None => return .Err(CronError.Unreachable("day overflow"))
 			}
+			dom += 1
+			dow = if dow == 6 { 0 } else { dow + 1 }
+			if dom > dim {
+				dom = 1
+				month += 1
+				if month > 12 {
+					month = 1
+					year += 1
+				}
+			}
 			sod = 0
-			scanned += 1
 		}
 		.Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+	}
+
+	/// Appends the next `count` strictly increasing matching UTC instants after `unixSec` directly into `dst`,
+	/// returning the count appended. Reuses calendar state across same-day occurrences for O(1) stepping.
+	/// Leaves `dst` unchanged on error.
+	pub fun NextNInto(self, unixSec: I64, count: I64, dst: List[I64]) -> I64 ! CronError {
+		if count < 0 {
+			return .Err(CronError.OutOfRange("count must be non-negative"))
+		}
+		if count > 1000000 {
+			return .Err(CronError.OutOfRange("count exceeds pre-allocation budget of 1000000"))
+		}
+		if count == 0 {
+			return .Ok(0)
+		}
+		let startLen = dst.Len()
+		match self.NextNAppend(unixSec, count, dst) {
+			.Ok(added) => .Ok(added)
+			.Err(e) => {
+				for dst.Len() > startLen {
+					_ = dst.Pop()
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	fun NextNAppend(self, unixSec: I64, count: I64, dst: List[I64]) -> I64 ! CronError {
+		let firstUtc = try self.NextAfter(unixSec)
+		dst.Push(firstUtc)
+		if count == 1 {
+			return .Ok(1)
+		}
+		// Keep calendar + (h, mi, s) + dayUtcBase warm across occurrences:
+		// same-day ticks take O(1) bitmask ops with zero divisions and zero per-tick checked arithmetic.
+		let firstLocal = firstUtc + self.offsetSec
+		var day = firstLocal / 86400
+		var sod = firstLocal - day * 86400
+		if sod < 0 {
+			day -= 1
+			sod += 86400
+		}
+		var h = sod / 3600
+		let initRem = sod - h * 3600
+		var mi = initRem / 60
+		var s = initRem - mi * 60
+		let initCivil = CivilFromDays(day)
+		var year = initCivil.year
+		var month = initCivil.month
+		var dom = initCivil.day
+		var dim = DaysInMonth(year, month)
+		var dow = WeekdayFromDays(day)
+		let monMask = (self.mon as U64) & 0x1FFEu64
+		let firstMon = Ctz64(monMask)
+		let hourMask = self.hour as U64
+		let minMask = self.min
+		let secMask = self.sec
+		let singleSec = (secMask & secMask - 1u64) == 0u64
+		let firstH = Ctz64(hourMask)
+		let firstM = Ctz64(minMask)
+		let firstS = Ctz64(secMask)
+		let firstTod = firstH * 3600 + firstM * 60 + firstS
+		let offsetSec = self.offsetSec
+
+		var daySec = match day.CheckedMul(86400) {
+			.Some(v) => v
+			.None => return .Err(CronError.Unreachable("day timestamp overflow"))
+		}
+		var daySafe = match daySec.CheckedAdd(86399) {
+			.Some(endLocal) => match endLocal.CheckedSub(offsetSec) {
+				.Some(_) => match daySec.CheckedSub(offsetSec) {
+					.Some(_) => true
+					.None => false
+				}
+				.None => false
+			}
+			.None => false
+		}
+		var dayUtcBase = if daySafe { daySec - offsetSec } else { 0 }
+		var produced: I64 = 1
+
+		for produced < count {
+			var foundSameDay = false
+			if !singleSec {
+				let ns = NextBitAtOrAfter(secMask, s + 1)
+				if ns >= 0 && ns < 60 {
+					s = ns
+					foundSameDay = true
+				}
+			}
+			if !foundSameDay {
+				let nm = NextBitAtOrAfter(minMask, mi + 1)
+				if nm >= 0 && nm < 60 {
+					mi = nm
+					s = firstS
+					foundSameDay = true
+				} else {
+					let nh = NextBitAtOrAfter(hourMask, h + 1)
+					if nh >= 0 && nh < 24 {
+						h = nh
+						mi = firstM
+						s = firstS
+						foundSameDay = true
+					}
+				}
+			}
+			if foundSameDay {
+				let tod = h * 3600 + mi * 60 + s
+				if daySafe {
+					dst.Push(dayUtcBase + tod)
+				} else {
+					let localSec = match daySec.CheckedAdd(tod) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("local timestamp overflow"))
+					}
+					let utcSec = match localSec.CheckedSub(offsetSec) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("UTC timestamp overflow"))
+					}
+					dst.Push(utcSec)
+				}
+				produced += 1
+				continue
+			}
+			// Advance to next matching day from tomorrow 00:00:00.
+			let startDay = day
+			day = match day.CheckedAdd(1) {
+				.Some(v) => v
+				.None => return .Err(CronError.Unreachable("day overflow"))
+			}
+			dom += 1
+			dow = if dow == 6 { 0 } else { dow + 1 }
+			if dom > dim {
+				dom = 1
+				month += 1
+				if month > 12 {
+					month = 1
+					year += 1
+				}
+				dim = DaysInMonth(year, month)
+			}
+			for true {
+				if day - startDay > MAX_SEARCH_DAYS {
+					return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+				}
+				if !HasBit(monMask, month) {
+					let nextMon = NextBitAtOrAfter(monMask, month + 1)
+					if nextMon >= 1 && nextMon <= 12 {
+						month = nextMon
+					} else {
+						year += 1
+						month = firstMon
+					}
+					dom = 1
+					dim = DaysInMonth(year, month)
+					day = DaysFromCivil(year, month, 1)
+					if day < startDay || day - startDay > MAX_SEARCH_DAYS {
+						return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+					}
+					dow = WeekdayFromDays(day)
+					continue
+				}
+				let delta = self.DayDeltaInMonth(dom, dim, dow)
+				if delta < 0 {
+					let nextMon = NextBitAtOrAfter(monMask, month + 1)
+					if nextMon >= 1 && nextMon <= 12 {
+						month = nextMon
+					} else {
+						year += 1
+						month = firstMon
+					}
+					dom = 1
+					dim = DaysInMonth(year, month)
+					day = DaysFromCivil(year, month, 1)
+					if day < startDay || day - startDay > MAX_SEARCH_DAYS {
+						return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+					}
+					dow = WeekdayFromDays(day)
+					continue
+				}
+				if delta > 0 {
+					day = match day.CheckedAdd(delta) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("day overflow"))
+					}
+					if day - startDay > MAX_SEARCH_DAYS {
+						return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+					}
+					dom += delta
+					dow = (dow + delta) % 7
+				}
+				break
+			}
+			daySec = match day.CheckedMul(86400) {
+				.Some(v) => v
+				.None => return .Err(CronError.Unreachable("day timestamp overflow"))
+			}
+			daySafe = match daySec.CheckedAdd(86399) {
+				.Some(endLocal) => match endLocal.CheckedSub(offsetSec) {
+					.Some(_) => match daySec.CheckedSub(offsetSec) {
+						.Some(_) => true
+						.None => false
+					}
+					.None => false
+				}
+				.None => false
+			}
+			if daySafe {
+				dayUtcBase = daySec - offsetSec
+				dst.Push(dayUtcBase + firstTod)
+			} else {
+				let localSec = match daySec.CheckedAdd(firstTod) {
+					.Some(v) => v
+					.None => return .Err(CronError.Unreachable("local timestamp overflow"))
+				}
+				let utcSec = match localSec.CheckedSub(offsetSec) {
+					.Some(v) => v
+					.None => return .Err(CronError.Unreachable("UTC timestamp overflow"))
+				}
+				dst.Push(utcSec)
+			}
+			h = firstH
+			mi = firstM
+			s = firstS
+			produced += 1
+		}
+		.Ok(produced)
 	}
 
 	/// Returns the next `count` strictly increasing matching UTC instants after `unixSec`.
@@ -172,14 +572,7 @@ def CronSchedule {
 		if count == 0 {
 			return .Ok(out)
 		}
-		var cursor = unixSec
-		var i: I64 = 0
-		for i < count {
-			let nxt = try self.NextAfter(cursor)
-			out.Push(nxt)
-			cursor = nxt
-			i += 1
-		}
+		_ = try self.NextNAppend(unixSec, count, out)
 		.Ok(out)
 	}
 }
@@ -190,34 +583,44 @@ pub struct Cron {}
 def Cron {
 	/// Parses an expression with UTC (`offsetSec = 0`).
 	pub fun Parse(expr: String) -> CronSchedule ! CronError {
-		ParseScheduleWith(expr, 0)
+		ParseScheduleBytesWith(expr.Bytes(), 0)
+	}
+
+	/// Parses an expression directly from a UTF-8 byte slice with UTC (`offsetSec = 0`).
+	pub fun ParseSlice(expr: Slice[U8]) -> CronSchedule ! CronError {
+		ParseScheduleBytesWith(expr, 0)
+	}
+
+	/// Parses an expression directly from a UTF-8 byte slice with a fixed UTC offset in seconds.
+	pub fun ParseSliceWithOffset(expr: Slice[U8], offsetSec: I64) -> CronSchedule ! CronError {
+		ParseScheduleBytesWith(expr, offsetSec)
 	}
 
 	/// Parses an expression with a fixed UTC offset in seconds (for example `28800` for UTC+8).
 	pub fun ParseWithOffset(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
-		ParseScheduleWith(expr, offsetSec)
+		ParseScheduleBytesWith(expr.Bytes(), offsetSec)
 	}
 
 	/// Alias for [`ParseWithOffset`].
 	pub fun ParseWith(expr: String, offsetSec: I64) -> CronSchedule ! CronError {
-		ParseScheduleWith(expr, offsetSec)
+		ParseScheduleBytesWith(expr.Bytes(), offsetSec)
 	}
 
 	/// Parses `expr` (UTC) and returns the first matching UTC instant strictly after `unixSec`.
 	pub fun NextAfter(expr: String, unixSec: I64) -> I64 ! CronError {
-		let schedule = try ParseScheduleWith(expr, 0)
+		let schedule = try ParseScheduleBytesWith(expr.Bytes(), 0)
 		schedule.NextAfter(unixSec)
 	}
 
 	/// Parses `expr` (UTC) and returns the next `count` matching UTC instants after `unixSec`.
 	pub fun NextN(expr: String, unixSec: I64, count: I64) -> List[I64] ! CronError {
-		let schedule = try ParseScheduleWith(expr, 0)
+		let schedule = try ParseScheduleBytesWith(expr.Bytes(), 0)
 		schedule.NextN(unixSec, count)
 	}
 
 	/// Parses `expr` (UTC) and reports whether `unixSec` matches; parse errors yield `false`.
 	pub fun MatchesAt(expr: String, unixSec: I64) -> Bool {
-		match ParseScheduleWith(expr, 0) {
+		match ParseScheduleBytesWith(expr.Bytes(), 0) {
 			.Ok(schedule) => schedule.MatchesAt(unixSec)
 			.Err(_) => false
 		}

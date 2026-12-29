@@ -17,13 +17,14 @@ Pure-Lin, zero-dependency Sans-IO cron expression parser and lightweight corouti
 - **月份与星期名称**：`JAN..DEC`、`SUN..SAT`（大小写不敏感；`SUN = 0 ... SAT = 6`，数字 `7` 也映射为周日）。
 - **宏**：`@hourly`、`@daily`、`@midnight`、`@weekly`、`@monthly`、`@yearly`（另支持 `@annually` 别名）。
 - **标准 `dom`/`dow` OR 语义**：当“月内日”和“星期”两个字段均受限时，日期满足**任一**即匹配；仅一个受限时只看该字段；两者均不受限时每天都匹配。
-- **确定性 Sans-IO 计算**：`NextAfter(unixSec) -> I64 ! CronError`、`NextN(unixSec, count) -> List[I64] ! CronError` 与 `MatchesAt(unixSec) -> Bool` 均为仅依赖 Unix 秒的纯函数，不读取系统时钟或 OS 时区库。
-- **固定偏移时区**：`ParseWith(expr, offsetSec)`（例如北京时间 UTC+8 使用 `+28800`）按固定偏移解释本地日历字段并返回 UTC 时间戳。
-- **搜索有界、永不死循环**：`NextAfter` 最多扫描 `8 * 366 + 2` 天（覆盖闰年与跨 4/8 年的 `Feb 29`）。`0 0 30 2 *` 等不可能日期确定性返回 `.Err(.Unreachable)`。
+- **确定性 Sans-IO 计算**：`NextAfter(unixSec) -> I64 ! CronError`、`NextN(unixSec, count) -> List[I64] ! CronError`、零分配 `NextNInto(unixSec, count, dst) -> I64 ! CronError` 与 `MatchesAt(unixSec) -> Bool` 均为仅依赖 Unix 秒的纯函数，不读取系统时钟或 OS 时区库。
+- **零分配解析与 O(1) 位图跳转**：`Parse` / `ParseSlice` / `ParseSliceWithOffset` 直接基于 UTF-8 字节切片扫描字段，零中间字符串分配；`NextAfter` / `NextN` / `NextNInto` 通过 `core.bits.TrailingZeros64` 按秒、分、时、日、月直接跳转。
+- **固定偏移时区**：`ParseWith(expr, offsetSec)` / `ParseSliceWithOffset(bytes, offsetSec)`（例如北京时间 UTC+8 使用 `+28800`）按固定偏移解释本地日历字段并返回 UTC 时间戳。
+- **搜索有界、永不死循环**：`NextAfter` 搜索上限固定为 `8 * 366 + 2` 天（覆盖闰年与跨 4/8 年世纪间隔如 `2096 -> 2104` 的 `Feb 29`）。`0 0 30 2 *` 等不可能日期确定性返回 `.Err(.Unreachable)`。
 - **显式白名单调度器**：`Scheduler` 使用轻量后台协程，只调度调用方 `Map[String, JobFn]` 白名单中已存在的处理器名；无字符串反射、动态求值或代码加载。重复任务 ID 与未知处理器均返回结构化错误。
 - **重叠控制与生命周期**：`OverlapPolicy.Skip` / `OverlapPolicy.Allow`、全局 `Pause`/`Resume`、按任务 `PauseTask`/`ResumeTask`、异步 `RunNow`，以及幂等且远低于 500ms 退出的 `Stop`。
 - **结构化错误**：`CronError { kind; message }` 与 `CronErrorKind`（`Syntax`、`OutOfRange`、`Unreachable`、`DuplicateJob`、`UnknownJob`、`Closed`），`ToString()` 以 `"cron: "` 为前缀。
-- **纯 Lin、零依赖、零 unsafe**：实现侧仅使用 `core.math` / `std.time`；无 FFI、无 `@Extern`/`@Link`、无 `unsafe`、无全局可变状态、无文件系统/网络调用。
+- **纯 Lin、零依赖、零 unsafe**：实现侧仅使用 `core.bits` / `core.math` / `std.time`；无 FFI、无 `@Extern`/`@Link`、无 `unsafe`、无全局可变状态、无文件系统/网络调用。
 
 ### 快速开始
 
@@ -97,8 +98,8 @@ fun SchedulerExample() {
 ### 公开 API
 
 - `errors.lin`：`CronErrorKind`、`CronError`（`New`、各 kind 构造器、`ToString` 前缀 `"cron: "`）。
-- `parser.lin`：`Parse(expr)`、`ParseWith(expr, offsetSec)`，表达式字节上限 `MAX_EXPR_BYTES = 512`。
-- `cron.lin`：`CronSchedule`（`OffsetSec`、`HasSeconds`、`MatchesAt`、`NextAfter`、`NextN`）与 `Cron` 命名空间（`Cron.Parse`、`Cron.ParseWith`、`Cron.NextAfter`、`Cron.NextN`、`Cron.MatchesAt`）。
+- `parser.lin`：`Parse(expr)`、`ParseWith(expr, offsetSec)`、`ParseWithOffset(expr, offsetSec)`、`ParseSlice(expr)`、`ParseSliceWithOffset(expr, offsetSec)`，表达式字节上限 `MAX_EXPR_BYTES = 512`。
+- `cron.lin`：`CronSchedule`（`OffsetSec`、`HasSeconds`、`MatchesAt`、`NextAfter`、`NextN`、`NextNInto`）与 `Cron` 命名空间（`Cron.Parse`、`Cron.ParseSlice`、`Cron.ParseSliceWithOffset`、`Cron.ParseWith`、`Cron.ParseWithOffset`、`Cron.NextAfter`、`Cron.NextN`、`Cron.MatchesAt`）。
 - `scheduler.lin`：`JobFn = () -> Unit`、`OverlapPolicy { Skip; Allow }`、`SchedulerOptions { offsetSec = 0; overlap = .Skip; pollMs = 20 }`、`TaskStats { runs; skips; inFlight; paused }`、`Scheduler`（`New`、`NewWithClock`、`Schedule`、`Start`、`RunNow`、`Pause`、`Resume`、`PauseTask`、`ResumeTask`、`Stop`、`Stats`、`IsStopped`、`IsStarted`）及 `NewScheduler` 便捷入口。
 - `calendar.lin`：求值器使用的纯前推格里高利历日期辅助函数。
 
@@ -137,25 +138,27 @@ fun SchedulerExample() {
 
 ### 性能基线
 
-在隔离官方 `Lin 0.20.2`（`aarch64-macos`）下实测：
+在官方 `Lin 0.22.0-rc.1`（`--opt speed`，`aarch64-macos`）下实测：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 200ms
 ```
 
-| 基准 | 中位数 | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchParse5Field` | 8.9 µs | 6.6% | 321 B | 8 |
-| `BenchNextAfterComplex` | 34.8 µs | 20.0% | 0 B | 0 |
-| `BenchNext100Occurrences` | 91.8 µs | 16.6% | 933 B | 2 |
-| `BenchMatchesAt` | 120.4 ns | 14.6% | 0 B | 0 |
+| 基准 | `0.1.3` 中位数 | `0.1.4` 中位数 | 加速比 | `0.1.4` B/op | `0.1.4` allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchParse5Field` | 1.4 µs (323 B / 8a) | 411.6 ns | **3.40×** | 0 B | 0 |
+| `BenchParseSlice5Field` | — | 408.2 ns | — | 0 B | 0 |
+| `BenchNextAfterComplex` | 8.1 µs (0 B / 0a) | 179.9 ns | **45.0×** | 0 B | 0 |
+| `BenchNext100Occurrences` | 11.8 µs (957 B / 2a) | 1.9 µs | **6.21×** | 948 B | 2 |
+| `BenchNext100Into` | — | 1.8 µs | **6.56× vs `NextN`** | 0 B | 0 |
+| `BenchMatchesAt` | 25.8 ns (0 B / 0a) | 18.1 ns | **1.43×** | 0 B | 0 |
 
-基线说明（如实测量，无 benchmark 专用捷径）：
+基线说明（如实测量，100% 安全纯 Lin、零 `unsafe`，无 benchmark 专用捷径）：
 
-- `BenchParse5Field` 在 8 个 5 段表达式间轮转；分配来自解析时对字段子串的切分与不可变位图调度对象的构建。
-- `BenchNextAfterComplex` 在 4 个调度（含 `0 0 29 2 *`）间轮转，闰日搜索可能按天扫描至多四年；按天循环零分配。
-- `BenchNext100Occurrences` 轮转 4 个起始时刻并计算 `NextN(base, 100)`；2 次分配对应结果 List 及其扩容。
-- `BenchMatchesAt` 轮转 8 个时间戳，为纯位图 + 日历日期转换路径，零分配。
+- `BenchParse5Field` / `BenchParseSlice5Field` 在 8 个 5 段表达式间轮转；栈上区间切片扫描消除了解析期的中间字符串分配（`8 -> 0 allocs/op`）。
+- `BenchNextAfterComplex` 在 4 个调度（含 `0 0 29 2 *`）间轮转；通过 `TrailingZeros64` 对时分秒、月内日、星期与月份执行 O(1) 位图跳转，替代逐日扫描并保持完全一致的 8 年搜索上限与闰年语义。
+- `BenchNext100Occurrences` / `BenchNext100Into` 轮转 4 个起始时刻计算 100 次触发并复用日历状态；`NextNInto` 写入调用方复用的 `List[I64]`，达到 `0 B / 0 allocs` 且出错时原子回滚。
+- `BenchMatchesAt` 轮转 8 个时间戳，在全月且无月内日限制的常见调度上跳过公历日期换算。
 - 所有基准均通过 `b.Keep(...)` 消费返回值；具体数值受宿主负载影响。
 
 ### 已知限制

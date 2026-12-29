@@ -11,27 +11,36 @@ pub struct CivilDate {
 }
 
 /// Floored integer division (`a / b` rounded toward negative infinity) for positive `b`.
+@Inline
 @NoGC
 fun FloorDiv(a: I64, b: I64) -> I64 {
+	if a >= 0 {
+		return a / b
+	}
 	var q = a / b
-	let r = a % b
-	if r != 0 && r < 0 != b < 0 {
+	let r = a - q * b
+	if r != 0 {
 		q -= 1
 	}
 	q
 }
 
 /// Floored modulo in `[0, b)` for positive `b`.
+@Inline
 @NoGC
 fun FloorMod(a: I64, b: I64) -> I64 {
+	if a >= 0 {
+		return a % b
+	}
 	var r = a % b
-	if r != 0 && r < 0 != b < 0 {
+	if r < 0 {
 		r += b
 	}
 	r
 }
 
 /// Returns `true` when `year` is a Gregorian leap year.
+@Inline
 @NoGC
 fun IsLeapYear(year: I64) -> Bool {
 	if FloorMod(year, 400) == 0 {
@@ -44,6 +53,7 @@ fun IsLeapYear(year: I64) -> Bool {
 }
 
 /// Returns the number of days in `month` (`1..12`) of `year`.
+@Inline
 @NoGC
 fun DaysInMonth(year: I64, month: I64) -> I64 {
 	if month == 2 {
@@ -59,6 +69,7 @@ fun DaysInMonth(year: I64, month: I64) -> I64 {
 }
 
 /// Converts a civil date to days since `1970-01-01` (which is day `0`).
+@Inline
 @NoGC
 fun DaysFromCivil(year: I64, month: I64, day: I64) -> I64 {
 	var y = year
@@ -74,6 +85,7 @@ fun DaysFromCivil(year: I64, month: I64, day: I64) -> I64 {
 }
 
 /// Converts days since `1970-01-01` to a proleptic Gregorian civil date.
+@Inline
 @NoGC
 fun CivilFromDays(days: I64) -> CivilDate {
 	let z = days + 719468
@@ -96,8 +108,13 @@ fun CivilFromDays(days: I64) -> CivilDate {
 	CivilDate{ year: year; month: month; day: day }
 }
 
-/// Returns weekday `0..7` (Sunday = `0`) for days since `1970-01-01` (Thursday = `4`).
+/// Returns weekday `0..6` (Sunday = `0`) for days since `1970-01-01` (Thursday = `4`).
+@Inline
 @NoGC
 fun WeekdayFromDays(days: I64) -> I64 {
-	FloorMod(days + 4, 7)
+	let s = days + 4
+	if s >= 0 {
+		return s % 7
+	}
+	FloorMod(s, 7)
 }

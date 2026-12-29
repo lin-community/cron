@@ -100,3 +100,47 @@ fun BenchMatchesAt(b: ^testing.Bench) {
 	}
 	b.Keep(*counter)
 }
+
+@Bench
+fun BenchParseSlice5Field(b: ^testing.Bench) {
+	let samples: List[Slice[U8]] = [
+		b"*/5 * * * *", b"0 9-17 * * MON-FRI", b"15,45 0,12 1 JAN,JUL *", b"0 0 13 * 5",
+		b"30 8-18 * * 1-5", b"0 0 29 2 *", b"10-50/10 */2 * * *", b"59 23 31 12 *",
+	]
+	let counter = box (0 as I64)
+	b.Iter { =>
+		let idx = *counter % 8
+		*counter = *counter + 1
+		let sc = match ParseSlice(samples[idx]) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench ParseSlice failed: " + e.ToString())
+		}
+		b.Keep(sc)
+	}
+	b.Keep(*counter)
+}
+
+@Bench
+fun BenchNext100Into(b: ^testing.Bench) {
+	let sc = match Parse("*/7 8-20 * * MON-FRI") {
+		.Ok(v) => v
+		.Err(e) => panic ("bench Next100Into parse failed: " + e.ToString())
+	}
+	let bases: List[I64] = [1735689600, 1704067200, 1719792000, 1767225600]
+	let buf = List[I64].WithCapacity(100)
+	let counter = box (0 as I64)
+	b.Iter { =>
+		let k = *counter
+		*counter = k + 1
+		buf.Clear()
+		let n = match sc.NextNInto(bases[k % bases.Len()], 100, buf) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench NextNInto failed: " + e.ToString())
+		}
+		if n != 100 || buf.Len() != 100 {
+			panic "bench NextNInto returned wrong count"
+		}
+		b.Keep(buf[99])
+	}
+	b.Keep(*counter)
+}
