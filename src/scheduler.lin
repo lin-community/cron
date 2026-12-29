@@ -6,7 +6,7 @@
 import std.time
 
 /// Job callback type stored in the explicit whitelist registry.
-pub type JobFn = () -> Unit
+pub alias JobFn = () -> Unit
 
 /// Policy applied when a task's previous run is still in flight.
 pub enum OverlapPolicy {
