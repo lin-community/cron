@@ -1,0 +1,315 @@
+//! Multi-occurrence batch stepping (`NextN`, `NextNInto`) for `CronSchedule`.
+
+def CronSchedule {
+	/// Appends the next `count` strictly increasing matching UTC instants after `unixSec` directly into `dst`,
+	/// returning the count appended. Reuses calendar state across same-day occurrences for O(1) stepping.
+	/// Leaves `dst` unchanged on error.
+	pub fun NextNInto(self, unixSec: I64, count: I64, dst: List[I64]) -> I64 ! CronError {
+		if count < 0 {
+			return .Err(CronError.OutOfRange("count must be non-negative"))
+		}
+		if count > 1000000 {
+			return .Err(CronError.OutOfRange("count exceeds pre-allocation budget of 1000000"))
+		}
+		if count == 0 {
+			return .Ok(0)
+		}
+		let startLen = dst.Len()
+		match self.NextNAppend(unixSec, count, dst) {
+			.Ok(added) => .Ok(added)
+			.Err(e) => {
+				for dst.Len() > startLen {
+					_ = dst.Pop()
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Returns the next `count` strictly increasing matching UTC instants after `unixSec`.
+	pub fun NextN(self, unixSec: I64, count: I64) -> List[I64] ! CronError {
+		if count < 0 {
+			return .Err(CronError.OutOfRange("count must be non-negative"))
+		}
+		if count > 1000000 {
+			return .Err(CronError.OutOfRange("count exceeds pre-allocation budget of 1000000"))
+		}
+		let out = List[I64].WithCapacity(count)
+		if count == 0 {
+			return .Ok(out)
+		}
+		_ = try self.NextNAppend(unixSec, count, out)
+		.Ok(out)
+	}
+
+	fun NextNAppend(self, unixSec: I64, count: I64, dst: List[I64]) -> I64 ! CronError {
+		let firstUtc = try self.NextAfter(unixSec)
+		dst.Push(firstUtc)
+		if count == 1 {
+			return .Ok(1)
+		}
+		let firstLocal = firstUtc + self.offsetSec
+		var day = firstLocal / 86400
+		var sod = firstLocal - day * 86400
+		if sod < 0 {
+			day -= 1
+			sod += 86400
+		}
+		let allMonths = (self.mon & 0x1FFEu16) == 0x1FFEu16
+		if allMonths && !self.domRestricted {
+			return self.NextNAppendFastDays(day, sod, count, dst)
+		}
+		self.NextNAppendCalendar(day, sod, count, dst)
+	}
+
+	/// Calendar-free batch stepping when all months match and `dom` is unrestricted.
+	fun NextNAppendFastDays(self, initDay: I64, initSod: I64, count: I64, dst: List[I64]) -> I64 ! CronError {
+		var day = initDay
+		var h = initSod / 3600
+		let initRem = initSod - h * 3600
+		var mi = initRem / 60
+		var s = initRem - mi * 60
+		var dow = WeekdayFromDays(day)
+		let hourMask = self.hour as U64
+		let minMask = self.min
+		let secMask = self.sec
+		let singleSec = (secMask & secMask - 1u64) == 0u64
+		let firstH = Ctz64(hourMask)
+		let firstM = Ctz64(minMask)
+		let firstS = Ctz64(secMask)
+		let firstTod = firstH * 3600 + firstM * 60 + firstS
+		let offsetSec = self.offsetSec
+		let dowMask = self.dow as U64
+
+		var daySafe = day >= -SAFE_DAY_LIMIT && day <= SAFE_DAY_LIMIT
+		var dayUtcBase = if daySafe { day * 86400 - offsetSec } else { 0 }
+		var hourUtcBase = dayUtcBase + h * 3600
+		var produced: I64 = 1
+
+		for produced < count {
+			var sameDay = false
+			if !singleSec {
+				let ns = NextBitAtOrAfter(secMask, s + 1)
+				if ns >= 0 && ns < 60 {
+					s = ns
+					sameDay = true
+				}
+			}
+			if !sameDay {
+				let nm = NextBitAtOrAfter(minMask, mi + 1)
+				if nm >= 0 && nm < 60 {
+					mi = nm
+					s = firstS
+					sameDay = true
+				} else {
+					let nh = NextBitAtOrAfter(hourMask, h + 1)
+					if nh >= 0 && nh < 24 {
+						h = nh
+						mi = firstM
+						s = firstS
+						hourUtcBase = dayUtcBase + h * 3600
+						sameDay = true
+					}
+				}
+			}
+			if sameDay {
+				if daySafe {
+					dst.Push(hourUtcBase + mi * 60 + s)
+				} else {
+					match LocalDayTodToUtc(day, h * 3600 + mi * 60 + s, offsetSec) {
+						.Some(u) => dst.Push(u)
+						.None => return .Err(CronError.Unreachable("timestamp overflow"))
+					}
+				}
+				produced += 1
+				continue
+			}
+			// Advance to next matching weekday without any civil-date math.
+			var step: I64 = 1
+			if self.dowRestricted {
+				let nextDow = if dow == 6 { 0 } else { dow + 1 }
+				let extra = DowDelta(dowMask, nextDow)
+				if extra < 0 {
+					return .Err(CronError.Unreachable("schedule has an empty weekday field"))
+				}
+				step = 1 + extra
+				dow = (dow + step) % 7
+			} else {
+				dow = if dow == 6 { 0 } else { dow + 1 }
+			}
+			day = match day.CheckedAdd(step) {
+				.Some(v) => v
+				.None => return .Err(CronError.Unreachable("day overflow"))
+			}
+			daySafe = day >= -SAFE_DAY_LIMIT && day <= SAFE_DAY_LIMIT
+			if daySafe {
+				dayUtcBase = day * 86400 - offsetSec
+				hourUtcBase = dayUtcBase + firstH * 3600
+				dst.Push(dayUtcBase + firstTod)
+			} else {
+				match LocalDayTodToUtc(day, firstTod, offsetSec) {
+					.Some(u) => dst.Push(u)
+					.None => return .Err(CronError.Unreachable("timestamp overflow"))
+				}
+			}
+			h = firstH
+			mi = firstM
+			s = firstS
+			produced += 1
+		}
+		.Ok(produced)
+	}
+
+	/// General calendar-aware batch stepping across months and day-of-month constraints.
+	fun NextNAppendCalendar(self, initDay: I64, initSod: I64, count: I64, dst: List[I64]) -> I64 ! CronError {
+		var day = initDay
+		var h = initSod / 3600
+		let initRem = initSod - h * 3600
+		var mi = initRem / 60
+		var s = initRem - mi * 60
+		let initCivil = CivilFromDays(day)
+		var year = initCivil.year
+		var month = initCivil.month
+		var dom = initCivil.day
+		var dim = DaysInMonth(year, month)
+		var dow = WeekdayFromDays(day)
+		let monMask = (self.mon as U64) & 0x1FFEu64
+		let firstMon = Ctz64(monMask)
+		let hourMask = self.hour as U64
+		let minMask = self.min
+		let secMask = self.sec
+		let singleSec = (secMask & secMask - 1u64) == 0u64
+		let firstH = Ctz64(hourMask)
+		let firstM = Ctz64(minMask)
+		let firstS = Ctz64(secMask)
+		let firstTod = firstH * 3600 + firstM * 60 + firstS
+		let offsetSec = self.offsetSec
+
+		var daySafe = day >= -SAFE_DAY_LIMIT && day <= SAFE_DAY_LIMIT
+		var dayUtcBase = if daySafe { day * 86400 - offsetSec } else { 0 }
+		var produced: I64 = 1
+
+		for produced < count {
+			var foundSameDay = false
+			if !singleSec {
+				let ns = NextBitAtOrAfter(secMask, s + 1)
+				if ns >= 0 && ns < 60 {
+					s = ns
+					foundSameDay = true
+				}
+			}
+			if !foundSameDay {
+				let nm = NextBitAtOrAfter(minMask, mi + 1)
+				if nm >= 0 && nm < 60 {
+					mi = nm
+					s = firstS
+					foundSameDay = true
+				} else {
+					let nh = NextBitAtOrAfter(hourMask, h + 1)
+					if nh >= 0 && nh < 24 {
+						h = nh
+						mi = firstM
+						s = firstS
+						foundSameDay = true
+					}
+				}
+			}
+			if foundSameDay {
+				let tod = h * 3600 + mi * 60 + s
+				if daySafe {
+					dst.Push(dayUtcBase + tod)
+				} else {
+					match LocalDayTodToUtc(day, tod, offsetSec) {
+						.Some(u) => dst.Push(u)
+						.None => return .Err(CronError.Unreachable("timestamp overflow"))
+					}
+				}
+				produced += 1
+				continue
+			}
+			let startDay = day
+			day = match day.CheckedAdd(1) {
+				.Some(v) => v
+				.None => return .Err(CronError.Unreachable("day overflow"))
+			}
+			dom += 1
+			dow = if dow == 6 { 0 } else { dow + 1 }
+			if dom > dim {
+				dom = 1
+				month += 1
+				if month > 12 {
+					month = 1
+					year += 1
+				}
+				dim = DaysInMonth(year, month)
+			}
+			for true {
+				if day - startDay > MAX_SEARCH_DAYS {
+					return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+				}
+				if !HasBit(monMask, month) {
+					let nextMon = NextBitAtOrAfter(monMask, month + 1)
+					if nextMon >= 1 && nextMon <= 12 {
+						month = nextMon
+					} else {
+						year += 1
+						month = firstMon
+					}
+					dom = 1
+					dim = DaysInMonth(year, month)
+					day = DaysFromCivil(year, month, 1)
+					if day < startDay || day - startDay > MAX_SEARCH_DAYS {
+						return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+					}
+					dow = WeekdayFromDays(day)
+					continue
+				}
+				let delta = self.DayDeltaInMonth(dom, dim, dow)
+				if delta < 0 {
+					let nextMon = NextBitAtOrAfter(monMask, month + 1)
+					if nextMon >= 1 && nextMon <= 12 {
+						month = nextMon
+					} else {
+						year += 1
+						month = firstMon
+					}
+					dom = 1
+					dim = DaysInMonth(year, month)
+					day = DaysFromCivil(year, month, 1)
+					if day < startDay || day - startDay > MAX_SEARCH_DAYS {
+						return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+					}
+					dow = WeekdayFromDays(day)
+					continue
+				}
+				if delta > 0 {
+					day = match day.CheckedAdd(delta) {
+						.Some(v) => v
+						.None => return .Err(CronError.Unreachable("day overflow"))
+					}
+					if day - startDay > MAX_SEARCH_DAYS {
+						return .Err(CronError.Unreachable("no matching instant within 8-year horizon"))
+					}
+					dom += delta
+					dow = (dow + delta) % 7
+				}
+				break
+			}
+			daySafe = day >= -SAFE_DAY_LIMIT && day <= SAFE_DAY_LIMIT
+			if daySafe {
+				dayUtcBase = day * 86400 - offsetSec
+				dst.Push(dayUtcBase + firstTod)
+			} else {
+				match LocalDayTodToUtc(day, firstTod, offsetSec) {
+					.Some(u) => dst.Push(u)
+					.None => return .Err(CronError.Unreachable("timestamp overflow"))
+				}
+			}
+			h = firstH
+			mi = firstM
+			s = firstS
+			produced += 1
+		}
+		.Ok(produced)
+	}
+}

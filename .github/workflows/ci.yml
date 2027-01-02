@@ -51,20 +51,32 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed .
 
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
-      - name: Pure-Lin boundary scan
+      - name: Pure-Lin boundary & file-length gate
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           if grep -RIn --include='*.lin' -E 'import (std|core)\.ffi|@Extern|@Link|\bunsafe\b' src/*.lin | grep -v '_test\.lin' | grep -q .; then
             echo "forbidden ffi/unsafe marker found in non-test source" >&2
             exit 1
           fi
+          for f in src/*.lin; do
+            case "$f" in *_test.lin) continue ;; esac
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "ERROR: $f has $lines lines (limit: 600)" >&2
+              exit 1
+            fi
+          done

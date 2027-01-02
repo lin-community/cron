@@ -1,6 +1,6 @@
 [package]
 name = "cron"
-version = "0.1.5"
+version = "0.1.6"
 entry = "src"
 lin = ">=0.22.0"
 description = "Pure-Lin, zero-dependency Sans-IO cron expression parser, deterministic next-run calculator, and lightweight coroutine scheduler with an explicit handler whitelist."
